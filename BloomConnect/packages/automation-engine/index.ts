@@ -1104,7 +1104,8 @@ const internal:Record<string,(input:never)=>unknown>={
     if(status!=='Submitted')return;
     const entry=row<{job_id:string}>('SELECT job_id FROM print_queue WHERE id=?',id)!;
     const order=job(entry.job_id);
-    if(order.customer_id)await automation({id:order.id,jobId:order.id,kind:'print-queued',customer:order.customer_id});
+    if(order.customer_id)void automation({id:order.id,jobId:order.id,kind:'print-queued',customer:order.customer_id})
+      .catch(()=>store.audit('Automation error','The print queue notification could not be processed.'));
   },
   async queue({id,status}:Input<'queue'>){const item=row<{job_id:string;status:string}>('SELECT * FROM print_queue WHERE id=?',id);if(!item||!['Submitted','Unconfirmed','Failed'].includes(item.status)||status==='Completed'&&item.status==='Failed')throw new Error('This queue entry cannot be updated.');
     run('UPDATE print_queue SET status=? WHERE id=?',status,id);store.audit('Print queue status',item.job_id+' · '+status);

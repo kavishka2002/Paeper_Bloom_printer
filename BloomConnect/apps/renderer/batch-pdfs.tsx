@@ -4,7 +4,8 @@ import {useQueryClient} from '@tanstack/react-query';
 import {ArrowDown,ArrowUp,BookOpen,Printer} from 'lucide-react';
 import {calculateBulk,documentPricing,type CalculationInput} from '../../packages/printing/calculation';
 import {canPrintWithoutCapabilities,isFileOutputPrinter,isPdfPrinter,isVirtualPrinter,validateSubmissionPrinter} from '../../packages/printing/capabilities';
-import {planDocument,type DocumentInfo} from '../../packages/printing/plan';
+import {planDocument,plannedOutput,type DocumentInfo} from '../../packages/printing/plan';
+import {maxRasterPixels,rasterPixels} from '../../packages/printing/raster-budget';
 import {batchPdfFileSchema,normalizedSettings,type BatchPdfFile} from '../../packages/printing/settings';
 import type {PricingRule} from '../../packages/shared/contracts';
 import {Button,Panel,PrinterPropertiesButton,money,useData} from './context';
@@ -78,10 +79,13 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   return()=>{live=false};
  },[selectionKey]);
  const covered=new Set(submissions);
+ const sendingFiles=new Set<string>(),unconfirmedFiles=new Set<string>();
  for(const entry of data.queue){
   if(entry.job_id!==orderId||!['Printing','Submitted','Unconfirmed','Completed'].includes(entry.status))continue;
   const selection=JSON.parse(entry.settings??'{}').fileSelection??selected;
   for(const id of selection)covered.add(id);
+  if(entry.status==='Printing')for(const id of selection)sendingFiles.add(id);
+  if(entry.status==='Unconfirmed')for(const id of selection)unconfirmedFiles.add(id);
  }
  const remaining=selected.filter(id=>!covered.has(id));
  const printerProblem=savedOrder?.status==='Cancelled'&&!pdfDestination?'Reopen the cancelled order before printing.':!printers.length?'Install or connect a printer in Windows, then click Refresh printers.':!printer?'Choose an available Windows printer.':'';
@@ -132,7 +136,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
  async function submit(action:'print'|'saveOrder'|'export'='print'){
   const exporting=action==='export'||action==='print'&&pdfDestination;
   const pendingFiles=exporting?selected.filter(id=>!exports.includes(id)):remaining;
-  if(submitting.current||!quote||problem||(action==='print'&&(printerProblem||!pendingFiles.length))||(exporting&&!pendingFiles.length))return;
+  if(submitting.current||!quote||problem||(action==='print'&&(printerProblem||!pendingFiles.length||!exporting&&sendingFiles.size))||(exporting&&!pendingFiles.length))return;
   submitting.current=true;
   setBusy(true);setNotice('');
   let submitted=0;
@@ -169,21 +173,27 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    }
    if(action==='saveOrder'){setNotice('Order '+id+' saved.');return}
    const groups:string[][]=[];
-   let lastKey='',sidesInGroup=0;
+   let lastKey='',sidesInGroup=0,pixelsInGroup=0;
    for(const file of pendingFiles){
     const input=settingsFor(printer,settings[file]);
-    const count=quote.files.find(item=>item.id===file)?.calculation;
-    const sides=count?count.printedSides+count.blankSides:200;
     const key=JSON.stringify(input);
-    const canGroup=!exporting&&input.orientation!=='auto'&&!isManualDuplex(input.duplex)&&input.ink!=='auto'&&input.ink!=='mixed';
-    if(canGroup&&key===lastKey&&sidesInGroup+sides<=200){groups.at(-1)!.push(file);sidesInGroup+=sides}
-    else{groups.push([file]);sidesInGroup=sides;lastKey=canGroup?key:''}
+    const canGroup=!exporting&&!(input.collate&&input.copies>1)&&input.orientation!=='auto'&&!isManualDuplex(input.duplex)&&input.ink!=='auto'&&input.ink!=='mixed';
+    const output=canGroup&&infos[file]?plannedOutput(planDocument(input,infos[file])):[];
+    const pixels=output.reduce((sum,side)=>sum+rasterPixels(side.width,side.height,input.renderDpi),0);
+    // Leave room for the Windows spooler to process the rendered canvases.
+    if(output.length&&key===lastKey&&sidesInGroup+output.length<=200&&pixelsInGroup+pixels<=maxRasterPixels/2){
+     groups.at(-1)!.push(file);sidesInGroup+=output.length;pixelsInGroup+=pixels;
+    }else{
+     groups.push([file]);sidesInGroup=output.length;pixelsInGroup=pixels;lastKey=output.length?key:'';
+    }
    }
+   // For larger batches, submit the first PDF before preparing a group of PDFs.
+   if(groups.length>1&&groups[0].length>1)groups.unshift(groups[0].splice(0,1));
    for(const group of groups){
     const [file]=group;
     sending=files.find(item=>item.id===file)?.name??file;
     const progress=group.length===1?String(submitted+1):(submitted+1)+'–'+(submitted+group.length);
-    setNotice((exporting?'Preparing PDF ':'Sending to printer ')+progress+' of '+pendingFiles.length+' · '+sending);
+    setNotice((exporting?'Preparing PDF ':'Preparing and sending PDF ')+progress+' of '+pendingFiles.length+' · '+sending);
     const request={id,...settingsFor(printer,settings[file]),fileSelection:group};
     if(exporting){
      if(!await window.bloom.call('savePrintPdf',request)){
@@ -210,7 +220,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   setFileSettings(previous=>({...previous,[current]:{...(previous[current]??defaults),...changes}}));
  }
  const outstanding=pdfDestination?selected.filter(id=>!exports.includes(id)).length:remaining.length;
- const canPrint=!!quote&&!problem&&!busy&&!editorOpen&&!printerProblem&&outstanding>0;
+ const canPrint=!!quote&&!problem&&!busy&&!editorOpen&&!printerProblem&&outstanding>0&&(pdfDestination||!sendingFiles.size);
  return <div className="studio-workspace batch-pdf-workspace">
   <Panel className="stack"><h2>1. Select PDFs</h2>
    {orderId&&!initialFile&&<Button className="secondary" disabled={busy} onClick={()=>{
@@ -310,7 +320,8 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    <Button disabled={!canPrint} aria-busy={busy} aria-describedby={printerProblem||pdfDestination||virtualPrinter?printerStatusId:undefined} onClick={()=>void submit()}><Printer size={17}/>{pdfDestination?'Save PDF':orderId&&remaining.length&&remaining.length<selected.length?'Print remaining PDFs':'Print Now'}</Button>
    {savedOrder&&<Button className="secondary" disabled={busy} onClick={()=>setBillOpen(true)}>View or send combined bill</Button>}
    {!orderId&&<Button className="quiet" disabled={!quote||!!problem||busy||editorOpen} onClick={()=>void submit('saveOrder')}>Save order for later</Button>}
-   {orderId&&<small>Order {orderId} · {outstanding} PDFs remaining to {pdfDestination?'save':'print'}</small>}
+   {orderId&&<small>Order {orderId} · {outstanding} PDFs remaining to {pdfDestination?'save':'send'}{!pdfDestination&&sendingFiles.size>0&&(' · '+sendingFiles.size+' in progress')}</small>}
+   {!pdfDestination&&unconfirmedFiles.size>0&&<small>{unconfirmedFiles.size} PDFs need verification. Check the Windows print queue and the printer output. If nothing was queued or printed, close the Unconfirmed submission in Print Queue to make its PDFs available to send again.</small>}
    <details><summary>Export options</summary><Button className="quiet" disabled={!quote||!!problem||busy||editorOpen||selected.every(id=>exports.includes(id))} onClick={()=>void submit('export')}>Save prepared PDFs</Button></details>
    {problem&&<p role="alert">{problem}</p>}
    {!problem&&selected.length>0&&!ready&&<small role="status">Reading the selected PDFs and shop rates…</small>}

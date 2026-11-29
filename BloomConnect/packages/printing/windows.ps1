@@ -54,7 +54,11 @@ $page.Color=[bool]$request.colour
 if($page.Color -and -not $settings.SupportsColor){throw 'This printer does not support colour.'}
 if($request.duplex -ne 'simplex' -and -not $settings.CanDuplex){throw 'Automatic duplex is not supported by this printer.'}
 $settings.Duplex=switch($request.duplex){'longEdge'{[System.Drawing.Printing.Duplex]::Vertical};'shortEdge'{[System.Drawing.Printing.Duplex]::Horizontal};default{[System.Drawing.Printing.Duplex]::Simplex}}
-$settings.Copies=1
+$copies=[int]$request.copies
+if($copies -lt 1){$copies=1}
+if($copies -gt 1 -and $copies -gt $settings.MaximumCopies){throw 'Requested copies exceed this printer driver limit.'}
+$settings.Copies=[int16]$copies
+$settings.Collate=$copies -gt 1
 $page.Margins=[System.Drawing.Printing.Margins]::new(0,0,0,0)
 $document=[System.Drawing.Printing.PrintDocument]::new()
 $document.PrinterSettings=$settings;$document.DefaultPageSettings=$page

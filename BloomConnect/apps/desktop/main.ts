@@ -209,18 +209,25 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
     ?await engine<ManualFeedProfile|null>('manualFeedProfile',{printer:input.printer,landscape:sheetLandscape,edge})
     :null;
   const first=input.manualFirstSide??profile?.first??'front',second=first==='front'?'back':'front';
+  // A collated document can be rendered once and repeated by Windows as complete copies.
+  const spoolCopies=!test&&!virtual&&!manual&&verified.collate&&verified.sideSelection==='all'&&
+    files.length===1&&!verified.photoBatch&&!Object.keys(verified.photoItems).length
+    ?verified.fileCopies[files[0].id]??verified.copies:1;
+  const driverCopyLimit=Math.max(1,Math.floor(capabilities?.maximumCopies??1));
+  const copyRuns=Array.from({length:Math.ceil(spoolCopies/driverCopyLimit)},(_,index)=>Math.min(driverCopyLimit,spoolCopies-index*driverCopyLimit));
   const entry=test?'':await engine<string>('printStart',{...input,manualFeedApplied:profile??undefined});
   let attempted=false;
   let cancelled=false;
   let verifiedFeed:ManualFeedProfile|undefined;
   async function submitPass(pass:Input<'print'>,reverse=false,rotate=false){
+    const renderInput=spoolCopies>1?{...pass,copies:1,fileCopies:{}}:pass;
     const win=new BrowserWindow(printWindowOptions);
     lock(win);
     const viewId=win.webContents.id;
     try{
       const rendered=new Promise<void>((resolve,reject)=>{
         const timer=setTimeout(()=>reject(new Error('Print preparation timed out.')),90000);
-        printViews.set(viewId,{data:{input:pass,files,testDuplex:test},ready:error=>{clearTimeout(timer);if(error)reject(new Error(error));else resolve()}});
+        printViews.set(viewId,{data:{input:renderInput,files,testDuplex:test},ready:error=>{clearTimeout(timer);if(error)reject(new Error(error));else resolve()}});
         win.once('closed',()=>{clearTimeout(timer);reject(new Error('Print view closed.'))});
       });
       await Promise.all([win.loadURL(index+'?print=1'),rendered]);
@@ -258,16 +265,29 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
             await writeFile(path,Buffer.from(png.slice('data:image/png;base64,'.length),'base64'));
             pages.push(path);
           }
-          requireLicense();
-          attempted=true;
-          const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages});
-          if(!result?.submitted||result.pages!==pages.length)throw new Error('Windows did not confirm all prepared sides.');
+          for(const copies of copyRuns){
+            requireLicense();
+            attempted=true;
+            const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages,copies});
+            if(!result?.submitted||result.pages!==pages.length)throw new Error('Windows did not confirm all prepared sides.');
+          }
         }finally{await rm(folder,{recursive:true,force:true})}
         return;
       }
-      requireLicense();
-      attempted=true;
-      await new Promise<void>((resolve,reject)=>win.webContents.print({silent:!fileOutput,deviceName:input.printer,landscape,color:colour,copies:1,collate:false,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>success?resolve():reject(new Error(reason||'Windows did not confirm submission.'))));
+      for(const copies of copyRuns){
+        requireLicense();
+        await new Promise<void>((resolve,reject)=>{
+          const timer=fileOutput?undefined:setTimeout(()=>reject(new Error('Windows did not confirm submission in time. Check the Windows print queue and printer output before retrying.')),60_000);
+          try{
+            attempted=true;
+            win.webContents.print({silent:!fileOutput,deviceName:input.printer,landscape,color:colour,copies,collate:copies>1,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>{
+              clearTimeout(timer);
+              if(success)resolve();
+              else reject(new Error(reason||'Windows did not confirm submission.'));
+            });
+          }catch(error){clearTimeout(timer);reject(error)}
+        });
+      }
     }finally{printViews.delete(viewId);if(!win.isDestroyed())win.destroy()}
   }
   try{
