@@ -67,6 +67,28 @@ $document.DocumentName=[string]$request.title
 $script:printIndex=0
 $script:pages=@($request.pages)
 $script:bookletSheet=$request.bookletSheet
+function Draw-BookletSpread($graphics,[System.Drawing.Bitmap]$bitmap,[System.Drawing.RectangleF]$destination){
+  if($script:bookletSheet.widthMm -lt 419 -or $script:bookletSheet.heightMm -lt 296){
+    $graphics.DrawImage($bitmap,$destination)
+    return
+  }
+  # Keep the A3 raster in one printer page while limiting each driver bitmap transfer.
+  $tileSize=1024
+  $scaleX=$destination.Width/$bitmap.Width
+  $scaleY=$destination.Height/$bitmap.Height
+  for($y=0;$y -lt $bitmap.Height;$y+=$tileSize){
+    for($x=0;$x -lt $bitmap.Width;$x+=$tileSize){
+      $width=[Math]::Min($tileSize,$bitmap.Width-$x)
+      $height=[Math]::Min($tileSize,$bitmap.Height-$y)
+      $source=[System.Drawing.Rectangle]::new($x,$y,$width,$height)
+      $target=[System.Drawing.RectangleF]::FromLTRB(
+        $destination.Left+$x*$scaleX,$destination.Top+$y*$scaleY,
+        $destination.Left+$source.Right*$scaleX,$destination.Top+$source.Bottom*$scaleY)
+      $tile=$bitmap.Clone($source,$bitmap.PixelFormat)
+      try{$graphics.DrawImage($tile,$target)}finally{$tile.Dispose()}
+    }
+  }
+}
 if($script:pages.Count -lt 1){throw 'No prepared pages to submit.'}
 $handler=[System.Drawing.Printing.PrintPageEventHandler]{param($sender,$event)
   $bitmap=[System.Drawing.Image]::FromFile([string]$script:pages[$script:printIndex])
@@ -87,7 +109,8 @@ $handler=[System.Drawing.Printing.PrintPageEventHandler]{param($sender,$event)
       $scale=[Math]::Min($availableWidth/$bitmap.Width,$availableHeight/$bitmap.Height)
       $width=$bitmap.Width*$scale
       $height=$bitmap.Height*$scale
-      $event.Graphics.DrawImage($bitmap,[single]($centreX-$width/2),[single]($centreY-$height/2),[single]$width,[single]$height)
+      $destination=[System.Drawing.RectangleF]::new($centreX-$width/2,$centreY-$height/2,$width,$height)
+      Draw-BookletSpread $event.Graphics $bitmap $destination
     }else{
       $event.Graphics.DrawImage($bitmap,[single](-$event.PageSettings.HardMarginX),[single](-$event.PageSettings.HardMarginY),[single]$event.PageBounds.Width,[single]$event.PageBounds.Height)
     }
