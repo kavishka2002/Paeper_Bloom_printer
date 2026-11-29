@@ -199,7 +199,8 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
     const margins=verified.margins??{left:verified.marginMm,right:verified.marginMm,top:verified.marginMm,bottom:verified.marginMm};
     for(const edge of ['left','right','top','bottom'] as const)if(Math.max(margins[edge],verified.printable?.[edge]??0)+.1<capabilities.printable[edge])throw new Error('Photo layout exceeds this printer printable area. Refresh the printer selection and review the new layout before printing.');
   }
-  const native=verified.tray!==undefined||!!verified.driverDpi;
+  // Each imposed booklet spread is a complete printer page. Bypass browser pagination.
+  const native=verified.tray!==undefined||!!verified.driverDpi||(!virtual&&verified.booklet);
   if(!test&&!files.length)throw new Error('This order has no files.');
   if(input.booklet&&(input.nup!==2||input.duplex==='simplex'||!input.landscape))throw new Error('Booklets require landscape paper, two pages per side and duplex.');
   const [sheetWidth,sheetHeight]=orientedPaper(verified);
@@ -243,8 +244,8 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
         cancelled=true;
         throw new Error('Print cancelled. Select a smaller page range to keep the chosen resolution.');
       }
-      const landscape=Math.abs(width-height)<.001?input.landscape:Math.abs(manifest.widthMm-height)<.01&&Math.abs(manifest.heightMm-width)<.01;
-      sheetLandscape=manifest.widthMm===manifest.heightMm?input.landscape:manifest.widthMm>manifest.heightMm;
+      const landscape=manifest.widthMm===manifest.heightMm?input.landscape:manifest.widthMm>manifest.heightMm;
+      sheetLandscape=landscape;
       edge=duplexEdge(pass.duplex,sheetLandscape);
       const colour=manifest.hasColour;
       if(colour&&capabilities&&!capabilities.colour)throw new Error('The selected printer does not advertise colour printing.');
@@ -268,7 +269,7 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
           for(const copies of copyRuns){
             requireLicense();
             attempted=true;
-            const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages,copies});
+            const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages,copies,bookletSheet:verified.booklet?{widthMm:manifest.widthMm,heightMm:manifest.heightMm}:undefined});
             if(!result?.submitted||result.pages!==pages.length)throw new Error('Windows did not confirm all prepared sides.');
           }
         }finally{await rm(folder,{recursive:true,force:true})}
@@ -448,7 +449,7 @@ else void app.whenReady().then(async()=>{
       case 'printerCapabilities':{const request=schemas.printerCapabilities.parse(input);return queryCapabilities(join(__dirname,'windows.ps1'),request.printer,request.settings?normalizedSettings(request.settings):undefined,request.reuseRecent)}
       case 'testDuplex':{
         const request=schemas.testDuplex.parse(input);
-        await printOrder({id:'Duplex test',...request,copies:1,colour:false,range:'',rotation:0,fit:'contain',layout:'single'},true);
+        await printOrder({id:'Duplex test',...request,nup:request.booklet?2:1,copies:1,colour:false,range:'',rotation:0,fit:'contain',layout:'single'},true);
         return;
       }
       case 'printerDialog':{const request=schemas.printerDialog.parse(input);const installed=await main.webContents.getPrintersAsync();if(!installed.some(p=>p.name===request.printer))throw new Error('Select an installed printer.');return openPrinterDialog(request.printer,request.kind)}

@@ -24,7 +24,7 @@ export const schemas = {
   printEstimate:calculationSchema,
   printerCapabilities:z.object({printer:label,settings:printSettingsSchema.optional(),reuseRecent:z.boolean().optional()}),
   printerDialog:z.object({printer:label,kind:z.enum(['preferences','properties'])}),
-  testDuplex:printSettingsSchema.pick({printer:true,paper:true,customPaper:true,orientation:true,landscape:true,duplex:true}).refine(settings=>settings.duplex!=='simplex'&&settings.orientation!=='auto','Choose double-sided printing and a fixed orientation.'),
+  testDuplex:printSettingsSchema.pick({printer:true,paper:true,customPaper:true,orientation:true,landscape:true,duplex:true,booklet:true}).refine(settings=>settings.duplex!=='simplex'&&settings.orientation!=='auto','Choose double-sided printing and a fixed orientation.'),
   openPrinterSettings:z.null(),
   manualFeedProfile:z.object({printer:label,landscape:z.boolean(),edge:z.enum(['long','short'])}),
   saveManualFeedProfile:z.object({printer:label,landscape:z.boolean(),edge:z.enum(['long','short']),profile:manualFeedProfileSchema,verified:z.literal(true)}),

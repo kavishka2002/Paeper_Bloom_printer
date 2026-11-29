@@ -21,14 +21,14 @@ export function DuplexOptions({allowOff=true}:{allowOff?:boolean}){
  </>;
 }
 
-export function DuplexTest({settings,unavailable=false,onDone}:{settings:Pick<PrintSettingsInput,'printer'|'paper'|'customPaper'|'orientation'|'landscape'|'duplex'>;unavailable?:boolean;onDone?:()=>Promise<unknown>}){
+export function DuplexTest({settings,unavailable=false,onDone}:{settings:Pick<PrintSettingsInput,'printer'|'paper'|'customPaper'|'orientation'|'landscape'|'duplex'|'booklet'>;unavailable?:boolean;onDone?:()=>Promise<unknown>}){
  const {error}=useData();
  const [testing,setTesting]=useState(false);
  return <Button className="secondary" disabled={testing||unavailable||!settings.printer||settings.duplex==='simplex'||settings.orientation==='auto'||isVirtualPrinter(settings.printer)}
   onClick={async()=>{
-   const {printer,paper,customPaper,orientation,landscape,duplex}=settings;
+   const {printer,paper,customPaper,orientation,landscape,duplex,booklet}=settings;
    setTesting(true);
-   try{await window.bloom.call('testDuplex',{printer,paper,customPaper,orientation,landscape,duplex});await onDone?.()}
+   try{await window.bloom.call('testDuplex',{printer,paper,customPaper,orientation,landscape,duplex,booklet});await onDone?.()}
    catch(e){error(e)}finally{setTesting(false)}
   }}>{testing?'Testing duplex…':'Test Double-Sided Printing'}</Button>;
 }

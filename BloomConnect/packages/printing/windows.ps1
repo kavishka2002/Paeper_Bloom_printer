@@ -66,12 +66,31 @@ $document.PrintController=[System.Drawing.Printing.StandardPrintController]::new
 $document.DocumentName=[string]$request.title
 $script:printIndex=0
 $script:pages=@($request.pages)
+$script:bookletSheet=$request.bookletSheet
 if($script:pages.Count -lt 1){throw 'No prepared pages to submit.'}
 $handler=[System.Drawing.Printing.PrintPageEventHandler]{param($sender,$event)
   $bitmap=[System.Drawing.Image]::FromFile([string]$script:pages[$script:printIndex])
   try{
     $event.Graphics.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $event.Graphics.DrawImage($bitmap,[single](-$event.PageSettings.HardMarginX),[single](-$event.PageSettings.HardMarginY),[single]$event.PageBounds.Width,[single]$event.PageBounds.Height)
+    if($script:bookletSheet){
+      if([Math]::Abs($event.PageBounds.Width*0.254-$script:bookletSheet.widthMm) -gt 1.1 -or
+         [Math]::Abs($event.PageBounds.Height*0.254-$script:bookletSheet.heightMm) -gt 1.1){
+        throw 'The printer returned a different paper size or orientation from the booklet preview. Check the paper size and Landscape in Printer Properties.'
+      }
+      # Keep the fold at the physical sheet centre, even with unequal hard margins.
+      $clip=$event.Graphics.VisibleClipBounds
+      $centreX=$event.PageBounds.Width/2-$event.PageSettings.HardMarginX
+      $centreY=$event.PageBounds.Height/2-$event.PageSettings.HardMarginY
+      $availableWidth=2*[Math]::Min($centreX-$clip.Left,$clip.Right-$centreX)
+      $availableHeight=2*[Math]::Min($centreY-$clip.Top,$clip.Bottom-$centreY)
+      if($availableWidth -le 0 -or $availableHeight -le 0){throw 'The driver returned an invalid printable area for this booklet.'}
+      $scale=[Math]::Min($availableWidth/$bitmap.Width,$availableHeight/$bitmap.Height)
+      $width=$bitmap.Width*$scale
+      $height=$bitmap.Height*$scale
+      $event.Graphics.DrawImage($bitmap,[single]($centreX-$width/2),[single]($centreY-$height/2),[single]$width,[single]$height)
+    }else{
+      $event.Graphics.DrawImage($bitmap,[single](-$event.PageSettings.HardMarginX),[single](-$event.PageSettings.HardMarginY),[single]$event.PageBounds.Width,[single]$event.PageBounds.Height)
+    }
   }finally{$bitmap.Dispose()}
   $script:printIndex++;$event.HasMorePages=($script:printIndex -lt $script:pages.Count)
 }
