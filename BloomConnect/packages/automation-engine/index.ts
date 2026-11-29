@@ -122,8 +122,9 @@ const queuedLiveMedia:Array<()=>void>=[];
 const queuedMedia:Array<()=>void>=[];
 let activeMediaDownloads=0;
 function startMediaDownloads(){
-  while(activeMediaDownloads<3){
-    const next=queuedLiveMedia.shift()??queuedMedia.shift();
+  // Leave a slot for new messages while chat history is downloading.
+  while(activeMediaDownloads<4){
+    const next=queuedLiveMedia.shift()??(activeMediaDownloads<3?queuedMedia.shift():undefined);
     if(!next)return;
     activeMediaDownloads++;
     next();
@@ -486,31 +487,48 @@ function processIncoming(events:Event[],imports:string[],live=false){
 }
 let syncingWeb:WebAdapter|undefined;
 let recoveringWeb:WebAdapter|undefined;
+let scanningCachedWeb:WebAdapter|undefined;
 let webRecoveryFailures=0;
 let webHistoryRetryAt=0;
 const webSyncRetryStatus='Chat sync interrupted. Retrying automatically…';
-function saveWebHistory(current:WebAdapter,messages:WebMessage[]){
+function saveWebHistory(current:WebAdapter,messages:WebMessage[],prioritizeUnread=false){
   if(web!==current||connection.status!=='Connected')return;
   const imports:string[]=[];
-  store.atomic(()=>{for(const message of messages)ingest(current.account,message,[],imports,true)});
+  const unreadImports:string[]=[];
+  store.atomic(()=>{
+    for(const message of messages)ingest(current.account,message,[],prioritizeUnread&&message.unread?unreadImports:imports,true);
+  });
+  if(unreadImports.length)processIncoming([],unreadImports,true);
   processIncoming([],imports);
+}
+function needsWebImport(current:WebAdapter):Parameters<WebAdapter['syncCachedMessages']>[0]{
+  const lookup=db.prepare('SELECT m.kind,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
+  return message=>{
+    const id=message.id?._serialized;
+    if(!id)return false;
+    const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string}|undefined;
+    return !saved||saved.kind==='ciphertext'||
+      ((message.type==='image'||message.type==='document')&&!saved.attachment);
+  };
+}
+async function recoverCachedWebMessages(){
+  const current=web;
+  if(!current||connection.status!=='Connected'||scanningCachedWeb===current)return;
+  scanningCachedWeb=current;
+  try{
+    await current.syncCachedMessages(needsWebImport(current),messages=>saveWebHistory(current,messages,true));
+  }catch{
+    // The periodic chat scan can still recover messages when the local collection is unavailable.
+  }finally{
+    if(scanningCachedWeb===current)scanningCachedWeb=undefined;
+  }
 }
 async function recoverWebMessages(){
   const current=web;
   if(!current||connection.status!=='Connected'||recoveringWeb===current)return;
   recoveringWeb=current;
   try{
-    const lookup=db.prepare('SELECT m.kind,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
-    const needsImport:Parameters<WebAdapter['syncCachedMessages']>[0]=message=>{
-      const id=message.id?._serialized;
-      if(!id)return false;
-      const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string}|undefined;
-      return !saved||saved.kind==='ciphertext'||
-        ((message.type==='image'||message.type==='document')&&!saved.attachment);
-    };
-    const consume=(messages:WebMessage[])=>saveWebHistory(current,messages);
-    const cachedMessages=current.syncCachedMessages(needsImport,consume).catch(()=>{});
-    const result=await current.syncHistory(consume,true,needsImport).finally(()=>cachedMessages);
+    const result=await current.syncHistory(messages=>saveWebHistory(current,messages),true,needsWebImport(current));
     if(result.chats&&result.failed===result.chats&&!result.imported)throw new Error('WhatsApp did not return messages for any direct chat.');
     if(web===current&&connection.status==='Connected'){
       webRecoveryFailures=0;
@@ -535,6 +553,7 @@ async function recoverWebMessages(){
   }
 }
 setInterval(()=>void recoverWebMessages(),8_000).unref();
+setInterval(()=>void recoverCachedWebMessages(),1_000).unref();
 async function syncChatDocuments({id}:Input<'webChatSync'>){
   const current=web;
   if(!current||connection.status!=='Connected')throw new Error('Connect WhatsApp Web before loading documents.');
@@ -649,6 +668,7 @@ async function connectWeb(_input:null=null,automatic=false){
         webRetryAttempt=0;
         if(webRetry){clearTimeout(webRetry);webRetry=undefined}
         connection={status:'Connected',mode:'web',phone,webhook:false};changed();
+        void recoverCachedWebMessages();
         void recoverWebMessages();
         void syncWebChats(true);
         for(const a of rows<{id:string}>("SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.account_id=? AND a.remote IS NOT NULL AND (a.status='Pending' OR (a.status='Available to download' AND m.direction='incoming')) ORDER BY a.created DESC",account))void receiveMedia(a.id).catch(()=>{});

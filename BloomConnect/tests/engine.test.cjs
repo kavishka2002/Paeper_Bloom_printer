@@ -412,14 +412,16 @@ test('WhatsApp Web QR, direct message attachment intake, automation and replies 
   assert.equal((await engine.call('snapshot',null)).messages.at(-1).direction,'outgoing');
   await writeFile(join(root,'live-event-missed'),'Only WhatsApp history has this PDF');
   let recovered;
-  for(let attempt=0;attempt<120;attempt++){
+  const recoveryDeadline=Date.now()+4_000;
+  do{
    recovered=await engine.call('snapshot',null);
    if(recovered.attachments.some(file=>file.message_id==='recovered-live-pdf'&&file.status==='Ready'))break;
    await new Promise(resolve=>setTimeout(resolve,100));
-  }
+  }while(Date.now()<recoveryDeadline);
+  assert.ok(recovered.attachments.some(file=>file.message_id==='recovered-live-pdf'&&file.status==='Ready'),
+   'An unread PDF missed by the live event should be ready before the periodic chat sync');
   assert.equal(recovered.messages.filter(message=>message.id==='recovered-live-pdf').length,1);
   assert.equal(recovered.messages.find(message=>message.id==='recovered-live-pdf').unread,1);
-  assert.ok(recovered.attachments.some(file=>file.message_id==='recovered-live-pdf'&&file.status==='Ready'));
   assert.ok(recovered.customers.some(customer=>customer.phone==='94710000003'));
   await writeFile(join(root,'shop-data-marker'),'preserve');
   await engine.call('logout',null);

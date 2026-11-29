@@ -1,6 +1,7 @@
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {Client, LocalAuth, type Chat, type Contact, type Message} from 'whatsapp-web.js';
 import QRCode from 'qrcode';
 import {launch,type Browser,type ConsoleMessage,type HTTPRequest,type Page} from 'puppeteer-core';
@@ -540,17 +541,18 @@ export class WebAdapter {
     }
   }
   private isDirect(chat:string){return /^\d+@(?:c\.us|lid|s\.whatsapp\.net)$/.test(chat)}
-  private async identity(chat:string,contact?:Contact,name?:string):Promise<Identity>{
-    let phone=phoneFromChat(chat)||phoneFromChat(contact?.id?._serialized??'')||this.phonesByLid.get(chat)||'';
-    if(!phone&&chat.endsWith('@lid')){
-      const [match]=await historyWithin(this.client!.getContactLidAndPhone([chat]),3_000).catch(()=>[]);
-      phone=phoneFromChat(match?.pn??'');
-    }
+  private async identity(chat:string,contact?:Contact|Promise<Contact|undefined>,name?:string):Promise<Identity>{
+    const knownPhone=phoneFromChat(chat)||this.phonesByLid.get(chat)||'';
+    const contactPhone=contact instanceof Promise?'':phoneFromChat(contact?.id?._serialized??'');
+    const lookup=!knownPhone&&!contactPhone&&chat.endsWith('@lid')
+      ?historyWithin(this.client!.getContactLidAndPhone([chat]),3_000).catch(()=>[]):[];
+    const [resolvedContact,[match]]=await Promise.all([contact,lookup]);
+    const phone=phoneFromChat(chat)||phoneFromChat(resolvedContact?.id?._serialized??'')||knownPhone||phoneFromChat(match?.pn??'');
     if(phone){
       this.chats.set(phone,chat);
       if(chat.endsWith('@lid'))this.phonesByLid.set(chat,phone);
     }
-    return {chat,phone,name:contact?.name||contact?.pushname||name||phone||'WhatsApp contact'};
+    return {chat,phone,name:resolvedContact?.name||resolvedContact?.pushname||name||phone||'WhatsApp contact'};
   }
   private async captureIncoming(msg:Message,outgoing=false){
     const peer=outgoing?msg.to:msg.from;
@@ -558,9 +560,10 @@ export class WebAdapter {
     const chat=typeof remote==='string'&&remote?remote:peer;
     if(msg.fromMe!==outgoing||!this.isDirect(chat))return;
     const notifyName=(msg.rawData as {notifyName?:unknown}|undefined)?.notifyName;
-    const contact=phoneFromChat(chat)||this.phonesByLid.has(chat)||typeof notifyName==='string'
-      ?undefined:await historyWithin(outgoing?this.client!.getContactById(chat):msg.getContact(),3_000).catch(()=>undefined);
-    const info=this.normalize(msg,await this.identity(chat,contact,typeof notifyName==='string'?notifyName:undefined));
+    const name=typeof notifyName==='string'?notifyName:undefined;
+    const contact=phoneFromChat(chat)||this.phonesByLid.has(chat)||name
+      ?undefined:historyWithin(outgoing?this.client!.getContactById(chat):msg.getContact(),3_000).catch(()=>undefined);
+    const info=this.normalize(msg,await this.identity(chat,contact,name));
     if(info&&!this.stopped&&this.ready)this.callbacks.message(info);
   }
   private normalize(msg:MessageFields,identity:Identity):WebMessage|undefined{
@@ -688,7 +691,7 @@ export class WebAdapter {
         return [{id:{_serialized:id},formattedTitle:chat.formattedTitle,t:chat.t,isGroup:false as const}];
       });
     }));
-    const chats=(models?models.map(model=>new DirectChat(client,model)):await historyWithin(client.getChats()))
+    const chats=(models?.length?models.map(model=>new DirectChat(client,model)):await historyWithin(client.getChats()))
       .filter(chat=>!chat.isGroup&&this.isDirect(chat.id._serialized))
       .sort((a,b)=>(b.timestamp??0)-(a.timestamp??0));
     let failed=0;
@@ -722,12 +725,37 @@ export class WebAdapter {
     if(!this.ready)throw new Error('WhatsApp Web is offline.');
     const cached=this.incoming.get(id);
     this.incoming.delete(id);
-    const msg=cached?.hasMedia?cached:await historyWithin(this.client!.getMessageById(id));
-    signal.throwIfAborted();
-    if(!msg?.hasMedia)throw new Error('WhatsApp Web no longer has this attachment.');
-    const media=await msg.downloadMediaStream({chunkSize:2*1024*1024});
-    if(!media)throw new Error('WhatsApp Web did not return the attachment.');
-    return {stream:media.stream as AsyncIterable<Uint8Array>,size:typeof media.filesize==='number'&&Number.isSafeInteger(media.filesize)&&media.filesize>0?media.filesize:undefined};
+    const startup=AbortSignal.any([signal,AbortSignal.timeout(30_000)]);
+    let release=()=>{};
+    const interrupted=new Promise<never>((_,reject)=>{
+      const abort=()=>reject(signal.aborted?signal.reason:new Error('WhatsApp Web took too long to start the attachment download.'));
+      startup.addEventListener('abort',abort,{once:true});
+      release=()=>startup.removeEventListener('abort',abort);
+    });
+    try{
+      const client=this.client!;
+      let lastError:unknown;
+      for(const pause of [0,250,750,1500,3000,5000]){
+        if(pause)await Promise.race([interrupted,delay(pause,undefined,{signal:startup})]);
+        try{
+          const msg=!pause&&cached?.hasMedia?cached:await Promise.race([client.getMessageById(id),interrupted]);
+          if(!msg?.hasMedia)continue;
+          const request=msg.downloadMediaStream({chunkSize:2*1024*1024}).then(media=>{
+            if(startup.aborted){
+              media?.stream.destroy();
+              return undefined;
+            }
+            return media;
+          });
+          const media=await Promise.race([request,interrupted]);
+          if(media)return {stream:media.stream as AsyncIterable<Uint8Array>,size:typeof media.filesize==='number'&&Number.isSafeInteger(media.filesize)&&media.filesize>0?media.filesize:undefined};
+        }catch(error){
+          if(startup.aborted)throw error;
+          lastError=error;
+        }
+      }
+      throw new Error('WhatsApp Web did not return the attachment. Retry while WhatsApp is connected.',{cause:lastError});
+    }finally{release()}
   }
   async send(phone:string,text:string,knownChat?:string){
     if(!this.ready)throw new Error('WhatsApp Web is offline.');
