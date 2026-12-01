@@ -32,7 +32,7 @@ let lastStudioOutput:string|undefined;
 let stopping=false;
 let sequence=0;
 const awaiting=new Map<number,{resolve:(value:unknown)=>void;reject:(error:Error)=>void;timeout:NodeJS.Timeout}>();
-const printViews=new Map<number,{data:unknown;ready:(error:string)=>void}>();
+const printViews=new Map<number,{data:unknown;waitForData?:Promise<void>;ready:(error:string)=>void}>();
 const index='bloom://workspace/index.html';
 const startupUrl='bloom://workspace/startup.html';
 protocol.registerSchemesAsPrivileged([{scheme:'bloom',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
@@ -170,24 +170,67 @@ async function selectedPrintFiles(input:Input<'savePrintPdf'>){
  if(new Set(input.fileSelection).size!==input.fileSelection.length||input.fileSelection.some(id=>!available.some(file=>file.id===id)))throw new Error('Print selection must contain unique files from this order.');
  return input.fileSelection.map(id=>available.find(file=>file.id===id)!);
 }
+function startPrintWindow(){
+  const win=new BrowserWindow(printWindowOptions);
+  lock(win);
+  const viewId=win.webContents.id;
+  let allowData!:()=>void;
+  const waitForData=new Promise<void>(resolve=>{allowData=resolve});
+  const view={data:undefined as unknown,waitForData,ready:(_error:string)=>{}};
+  printViews.set(viewId,view);
+  const loaded=win.loadURL(index+'?print=1');
+  // Printer validation can fail before the caller awaits the navigation.
+  void loaded.catch(()=>{});
+  return {
+    win,
+    async prepare(data:unknown){
+      if(win.isDestroyed())throw new Error('Print view closed.');
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      let onClosed!:()=>void;
+      const rendered=new Promise<void>((resolve,reject)=>{
+        timer=setTimeout(()=>reject(new Error('Print preparation timed out.')),90000);
+        view.ready=error=>{if(error)reject(new Error(error));else resolve()};
+        onClosed=()=>reject(new Error('Print view closed.'));
+        win.once('closed',onClosed);
+      });
+      view.data=data;
+      allowData();
+      try{await Promise.all([loaded,rendered])}finally{clearTimeout(timer);win.removeListener('closed',onClosed)}
+    },
+    close(){
+      printViews.delete(viewId);
+      if(!win.isDestroyed())win.destroy();
+      allowData();
+    }
+  };
+}
 let activePrintOperations=0;
 async function printOrder(input:Input<'print'>,test=false){
-  activePrintOperations++;
-  try{return await submitPrintOrder(input,test)}finally{activePrintOperations--}
-}
-async function submitPrintOrder(input:Input<'print'>,test=false){
-  const verified=normalizedSettings(input);
   if(isPdfPrinter(input.printer))throw new Error('Use Save as PDF for the Microsoft Print to PDF device.');
+  activePrintOperations++;
+  let firstWindow:ReturnType<typeof startPrintWindow>|undefined;
+  try{
+    firstWindow=startPrintWindow();
+    return await submitPrintOrder(input,firstWindow,test);
+  }finally{
+    firstWindow?.close();
+    activePrintOperations--;
+  }
+}
+async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<typeof startPrintWindow>,test=false){
+  const verified=normalizedSettings(input);
   const [capabilities,files]=await Promise.all([
     queryCapabilities(join(__dirname,'windows.ps1'),input.printer,verified,true).catch(error=>{
       if(!canPrintWithoutCapabilities(verified))throw error;
       return undefined;
     }),
-    test?[]:selectedPrintFiles(input),
-    main.webContents.getPrintersAsync().then(printers=>{
-      if(!printers.some(printer=>printer.name===input.printer))throw new Error('Select an available Windows printer.');
-    })
+    test?[]:selectedPrintFiles(input)
   ]);
+  // The Windows capability query already verifies the selected printer.
+  if(capabilities?.name!==input.printer){
+    const printers=await main.webContents.getPrintersAsync();
+    if(!printers.some(printer=>printer.name===input.printer))throw new Error('Select an available Windows printer.');
+  }
   if(isPdfPrinter(input.printer,capabilities?.driver))throw new Error('Use Save as PDF for the Microsoft Print to PDF device.');
   const fileOutput=isFileOutputPrinter(capabilities?.port??'');
   const virtual=isVirtualPrinter(input.printer)||isVirtualPrinter(capabilities?.driver??'')||fileOutput;
@@ -220,18 +263,11 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
   let attempted=false;
   let cancelled=false;
   let verifiedFeed:ManualFeedProfile|undefined;
-  async function submitPass(pass:Input<'print'>,reverse=false,rotate=false){
+  async function submitPass(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse=false,rotate=false){
     const renderInput=spoolCopies>1?{...pass,copies:1,fileCopies:{}}:pass;
-    const win=new BrowserWindow(printWindowOptions);
-    lock(win);
-    const viewId=win.webContents.id;
+    const {win}=printWindow;
     try{
-      const rendered=new Promise<void>((resolve,reject)=>{
-        const timer=setTimeout(()=>reject(new Error('Print preparation timed out.')),90000);
-        printViews.set(viewId,{data:{input:renderInput,files,testDuplex:test},ready:error=>{clearTimeout(timer);if(error)reject(new Error(error));else resolve()}});
-        win.once('closed',()=>{clearTimeout(timer);reject(new Error('Print view closed.'))});
-      });
-      await Promise.all([win.loadURL(index+'?print=1'),rendered]);
+      await printWindow.prepare({input:renderInput,files,testDuplex:test});
       if(reverse||rotate)await win.webContents.executeJavaScript(`{
         const sheets=[...document.querySelectorAll('.sheet')];
         if(${reverse})sheets[0].parentElement.append(...sheets.reverse());
@@ -289,10 +325,10 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
           }catch(error){clearTimeout(timer);reject(error)}
         });
       }
-    }finally{printViews.delete(viewId);if(!win.isDestroyed())win.destroy()}
+    }finally{printWindow.close()}
   }
   try{
-    await submitPass(manual?{...input,sideSelection:first}:input);
+    await submitPass(firstWindow,manual?{...input,sideSelection:first}:input);
     if(manual){
       const result=await dialog.showMessageBox(main,{
         type:'question',title:'Manual two-sided printing',message:'Reload the '+first+'-side sheets',
@@ -304,7 +340,7 @@ async function submitPrintOrder(input:Input<'print'>,test=false){
         cancelled=true;
         throw new Error('Manual duplex was cancelled after the first pass. Check the sheets before starting another job.');
       }
-      await submitPass({...input,sideSelection:second},result.response===1,result.checkboxChecked);
+      await submitPass(startPrintWindow(),{...input,sideSelection:second},result.response===1,result.checkboxChecked);
       verifiedFeed={first,reverseSecond:result.response===1,rotateSecond:result.checkboxChecked,instructions:profile?.instructions??'Reinsert the sheets with the same face and top-edge direction used for your verified test.'};
     }
     if(entry)await engine('printFinish',{id:entry,error:'',partial:false});
@@ -426,7 +462,11 @@ else void app.whenReady().then(async()=>{
   const startup=startWorkspaceWindow(main,!process.env.BLOOMCONNECT_SMOKE_DIR,process.env.BLOOMCONNECT_SMOKE_STARTUP==='1');
   ipcMain.handle('bloom:startup-ready',event=>{if(trusted(event))void startup?.finish('ready')});
   ipcMain.handle('bloom:drop-files',async(event,paths:unknown,customer:unknown)=>{if(!trusted(event))throw new Error('Untrusted import request.');const owner=schemas.import.parse({customer});if(!Array.isArray(paths)||!paths.length||paths.length>40||paths.some(path=>typeof path!=='string'||path.length>4096||!isAbsolute(path)))throw new Error('Drop between 1 and 40 local files.');return engine('importLocal',{paths,customer:owner.customer})});
-  ipcMain.handle('bloom:print-data',event=>printViews.get(event.sender.id)?.data);
+  ipcMain.handle('bloom:print-data',async event=>{
+    const view=printViews.get(event.sender.id);
+    await view?.waitForData;
+    return view?.data;
+  });
   ipcMain.on('bloom:print-ready',(event,error:unknown)=>{if(typeof error==='string')printViews.get(event.sender.id)?.ready(error.slice(0,500))});
   ipcMain.handle('bloom:call',async(event,operation:unknown,data:unknown)=>{
     if(typeof operation!=='string'||!Object.hasOwn(schemas,operation))throw new Error('Invalid operation.');
@@ -751,14 +791,10 @@ else void app.whenReady().then(async()=>{
         await writeFile(join(root,'advanced-studio-booklet.png'),(await main.capturePage()).toPNG());
         main.webContents.debugger.detach();
         const options=schemas.print.parse({id:result.id,printer:'Smoke only - no submission',paper:'A4',renderDpi:300,copies:2,collate:true,colour:false,landscape:true,duplex:'shortEdge',range:'',rotation:0,fit:'contain',layout:'single',nup:2,booklet:true,binding:'left',marginMm:5,gapMm:2,borders:true});
-        const printWindow=new BrowserWindow(printWindowOptions);lock(printWindow);
+        const printWindow=startPrintWindow();
         try{
-          const prepared=new Promise<void>((resolve,reject)=>{
-            const timer=setTimeout(()=>reject(new Error('Advanced print preparation timed out.')),60000);
-            printViews.set(printWindow.webContents.id,{data:{input:options,files:[{id:result.file}]},ready:error=>{clearTimeout(timer);error?reject(new Error(error)):resolve()}});
-          });
-          await Promise.all([printWindow.loadURL(index+'?print=1'),prepared]);
-          const output=await printWindow.webContents.executeJavaScript(`(() => {
+          await printWindow.prepare({input:options,files:[{id:result.file}]});
+          const output=await printWindow.win.webContents.executeJavaScript(`(() => {
             const sheets=[...document.querySelectorAll('.sheet canvas')];
             return {sides:sheets.length,first:sheets[0].toDataURL(),dpi:window.__printManifest.renderDpi,
               copiesMatch:sheets.slice(0,6).every((sheet,index)=>sheet.toDataURL()===sheets[index+6]?.toDataURL())};
@@ -768,7 +804,7 @@ else void app.whenReady().then(async()=>{
           if(output.first!==result.preview)throw new Error('Preview does not match the submitted raster layout.');
           const printers=await main.webContents.getPrintersAsync();
           await writeFile(join(root,'advanced-print-smoke.json'),JSON.stringify({logicalPages:Number(result.selectedPages),physicalSheets:Number(result.sheets),imposedSides:output.sides/2,preparedCopies:2,renderDpi:output.dpi,previewMatchesPreparedSide:true,threeUpHandoutVerified:true,bookletWizardVerified:true,availablePrinters:printers.map(printer=>printer.name),physicalPrintingExecuted:false}));
-        }finally{printViews.delete(printWindow.webContents.id);printWindow.destroy()}
+        }finally{printWindow.close()}
       }
 
       if(process.env.BLOOMCONNECT_SMOKE_PHOTO==='1'){
@@ -800,6 +836,16 @@ else void app.whenReady().then(async()=>{
           await wait(()=>studio.querySelector('.photo-selection-panel small')?.textContent==='0 selected');
           (await wait(()=>button('Select all matching photos'))).click();
           const summary=await wait(()=>{const text=studio.querySelector('.photo-review-panel .panel-head small')?.textContent;return text?.includes('8 prints / 2 sheets')&&text});
+          const setCopyCount=(control,value)=>{control.value=String(value);control.dispatchEvent(new Event('change',{bubbles:true}))};
+          const layoutCopies=await wait(()=>[...studio.querySelectorAll('label')].find(label=>label.textContent.startsWith('Copies of finished layout'))?.querySelector('select'));
+          setCopyCount(layoutCopies,3);
+          await wait(()=>studio.querySelector('.photo-review-panel .panel-head small')?.textContent.includes('24 prints / 6 sheets'));
+          setCopyCount(layoutCopies,1);
+          const photoCopies=await wait(()=>[...studio.querySelectorAll('select[aria-label^="Copies of "]')].find(control=>control.value==='2'));
+          setCopyCount(photoCopies,3);
+          await wait(()=>studio.querySelector('.photo-review-panel .panel-head small')?.textContent.includes('9 prints / 3 sheets'));
+          setCopyCount(photoCopies,2);
+          await wait(()=>studio.querySelector('.photo-review-panel .panel-head small')?.textContent.includes('8 prints / 2 sheets'));
           const canvas=await wait(()=>studio.querySelector('.preview canvas:not([hidden])'));
           const first=canvas.toDataURL();
           (await wait(()=>button('More print settings'))).click();
@@ -821,6 +867,17 @@ else void app.whenReady().then(async()=>{
           const editor=await wait(()=>document.querySelector('dialog[open][aria-label="Edit photos"]'));
           await wait(()=>editor.querySelectorAll('.photo-editor-order-item').length===2);
           editor.querySelector('button[aria-label="Close details"]').click();
+          (await wait(()=>document.querySelector('button[title="Shop settings"]'))).click();
+          (await wait(()=>button('Print Pricing',document))).click();
+          const board=await wait(()=>[...document.querySelectorAll('fieldset')].find(group=>group.querySelector('legend')?.textContent==='Photo print board A4'));
+          const fields=[...board.querySelectorAll('input[type="number"]')];
+          if(fields.length!==4)throw new Error('Each stock must have four distinct sheet rates.');
+          const setRate=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+          fields.forEach((input,index)=>{setRate.call(input,String(10+index));input.dispatchEvent(new Event('input',{bubbles:true}))});
+          (await wait(()=>button('Save rates',board.closest('form')))).click();
+          await wait(()=>[...document.querySelectorAll('[role="status"],[role="alert"]')].some(status=>status.textContent.includes('Print rates saved')));
+          const savedRates=(await window.bloom.call('pricingRules',null)).filter(rule=>rule.media==='Photo board').sort((a,b)=>Number(a.duplex)-Number(b.duplex));
+          if(JSON.stringify(savedRates.map(rule=>[rule.policy.mono,rule.policy.colour]))!=='[[1000,1100],[1200,1300]]')throw new Error('Photo board rates did not save independently.');
           return {first,summary,landscapeGridVerified:true,fullPageDuplexVerified:true,singleScreenVerified:true};
         })()`);
         const win=new BrowserWindow(printWindowOptions);lock(win);

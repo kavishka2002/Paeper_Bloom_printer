@@ -1,3 +1,4 @@
+import {laserMedia,printProducts} from './print-products';
 import {documentPricing,pricingSchema,type PricingPolicy} from './calculation';
 import type {DocumentPlan} from './plan';
 import type {PrintSettingsInput} from './settings';
@@ -6,15 +7,20 @@ export function findPhotoPricing<Rule extends {method:string;paper:string;media?
  rules:readonly Rule[],
  settings:Pick<PrintSettingsInput,'paper'|'photoMedia'|'duplex'>
 ){
- return rules.find(rule=>rule.method==='photo'&&rule.paper===settings.paper&&(rule.media??'Default')===(settings.photoMedia??'Default')&&rule.duplex===(settings.duplex!=='simplex'));
+ const media=settings.photoMedia??'Default';
+ const method=media===laserMedia?'ordinary':'photo';
+ return rules.find(rule=>rule.method===method&&rule.paper===settings.paper&&(rule.media??'Default')===media&&rule.duplex===(settings.duplex!=='simplex'));
+}
+export function isNamedPrintProduct(settings:Pick<PrintSettingsInput,'paper'|'photoMedia'>){
+ return printProducts.some(product=>product.paper===settings.paper&&product.media===settings.photoMedia);
 }
 export function effectivePhotoPricing(
  configured:PricingPolicy|undefined,
  shop:{photo:number;mono:number;colour:number;duplexMono?:number;duplexColour?:number},
- duplex:PrintSettingsInput['duplex']
+ duplex:PrintSettingsInput['duplex'],acceptZero=false
 ):{policy:PricingPolicy;source:'photo rule'|'shop photo rate'|'shop print rates'}{
  const policy=configured&&pricingSchema.parse(configured);
- if(policy&&(policy.override||[policy.mono,policy.colour,policy.paperPerSheet,policy.setup,policy.finishing,policy.minimum,
+ if(policy&&(acceptZero||policy.override||[policy.mono,policy.colour,policy.paperPerSheet,policy.setup,policy.finishing,policy.minimum,
   ...Object.values(policy.photoSizes??{}),...policy.tiers.flatMap(tier=>[tier.mono,tier.colour])].some(rate=>rate>0))){
   return {policy,source:'photo rule'};
  }

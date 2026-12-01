@@ -1,4 +1,4 @@
-import {defaultDocumentDpi} from '../../packages/printing/raster-budget';
+import {findDocumentProductRate,printProducts} from '../../packages/printing/print-products';
 import {isAutomaticDuplex,isManualDuplex} from '../../packages/printing/duplex';
 import {useQueryClient} from '@tanstack/react-query';
 import {PhotoStudio} from './photos';
@@ -183,7 +183,7 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
   }catch{matchHint='Choose a valid page range to match the PDF paper size.'}
  }
  const paper=matched?.paper??manualPaper;
- const options={...baseOptions,paper,renderDpi:advanced.renderDpi??defaultDocumentDpi(paper,matched?.customPaper??baseOptions.customPaper),orientation:matched&&orientation==='portrait'&&advanced.orientation===undefined?'auto' as const:orientation,...(matched&&{customPaper:matched.customPaper,tray:undefined})} as const;
+ const options={...baseOptions,paper,renderDpi:advanced.renderDpi??150,adaptiveRenderDpi:advanced.renderDpi===undefined||advanced.adaptiveRenderDpi===true,orientation:matched&&orientation==='portrait'&&advanced.orientation===undefined?'auto' as const:orientation,...(matched&&{customPaper:matched.customPaper,tray:undefined})} as const;
  const paperWidth=options.customPaper?.widthMm,paperHeight=options.customPaper?.heightMm;
  const [capabilityError,setCapabilityError]=useState('');
  const [capabilityRefresh,refreshCapabilities]=useState(0);
@@ -199,8 +199,9 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  const virtualPrinter=isVirtualPrinter(printer)||isVirtualPrinter(capabilities?.driver??'')||fileOutput;
  const quickHandling=booklet?'booklet':advanced.poster?.enabled?'poster':nup>1?'multiple':'size';
  const method=booklet?'booklet':options.poster?.enabled?'poster':nup>1?'nup':'ordinary';
+ const productRule=options.documentMedia&&findDocumentProductRate(pricingRules,paper,options.documentMedia,twoSided);
  const rule=pricingRules.find(value=>value.method===method&&value.paper===paper&&value.duplex===twoSided&&(!value.media||value.media==='Default'));
- const policy=rule?.policy??documentPricing(data.settings!,duplex,basis,paper);
+ const policy=productRule?.policy??rule?.policy??documentPricing(data.settings!,duplex,basis,paper);
  const pricedBasis=policy.basis??'sheet';
  const automaticDuplex=isAutomaticDuplex(duplex);
  const manualFallback=!virtualPrinter&&automaticDuplex&&capabilities?.duplex===false;
@@ -298,6 +299,11 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  </Panel>}
  <Panel className="document-print-settings"><form className="stack" onSubmit={submit} onChangeCapture={()=>{settingsTouched.current=true}}><div inert={saving} className={batchEditor?"stack":"stack document-print-settings-scroll"}>{!batchEditor&&<h2>Print settings</h2>}
  <div className="form-grid">
+ <label>Print type<select value={printProducts.find(product=>product.media===options.documentMedia&&product.paper===paper)?.label??''} disabled={!!matched} onChange={e=>{
+  const product=printProducts.find(item=>item.label===e.target.value);
+  setAdvanced(prior=>({...prior,documentMedia:product?.media,...(product&&{customPaper:undefined,ink:'legacy' as const})}));
+  if(product){setPaper(product.paper);setColour(true)}
+ }}><option value="">Standard document</option>{printProducts.map(product=><option key={product.label}>{product.label}</option>)}</select></label>
  <label>Paper<select value={paper} disabled={!!matched} onChange={e=>{const value=e.target.value as typeof paper;setPaper(value);if(value==='Custom'&&!advanced.customPaper)setAdvanced(prior=>({...prior,customPaper:{widthMm:210,heightMm:297}}))}}>{paperNames.map(value=><option key={value}>{value}</option>)}</select></label>
  <label>Copies<input type="number" min="1" max="100" required value={copies} onChange={e=>setCopies(Number(e.target.value))}/></label>
  <label>Ink<select value={advanced.ink==='grayscale'?'grayscale':colour?'colour':'mono'} onChange={e=>{const value=e.target.value;setColour(value==='colour');setAdvanced(prior=>({...prior,ink:value==='grayscale'?'grayscale':'legacy'}))}}><option value="mono">Black &amp; white</option><option value="grayscale">Grayscale</option><option value="colour">Colour</option></select></label>
@@ -398,7 +404,7 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  {files.length>1&&<details><summary>Copies per file</summary>{files.map(file=><label key={file.id}>{file.name}<input type="number" min="1" max="100" value={advanced.fileCopies?.[file.id]??copies} onChange={e=>setAdvanced(prior=>({...prior,fileCopies:{...prior.fileCopies,[file.id]:Number(e.target.value)}}))}/></label>)}</details>}
  </div>
  {files.some(item=>item.mime.startsWith('image/'))&&<details><summary>Photo options</summary><div className="form-grid"><label>Rotation<select value={rotation} onChange={e=>setRotation(Number(e.target.value))}>{[0,90,180,270].map(value=><option key={value}>{value}</option>)}</select></label><label>Fit<select value={fit} onChange={e=>setFit(e.target.value as typeof fit)}><option value="contain">Fit inside</option><option value="cover">Fill and crop</option></select></label><label>Photo layout<select value={layout} onChange={e=>setLayout(e.target.value as typeof layout)}><option value="single">One photo</option><option value="four">Four per sheet</option><option value="passport">Six 35 x 45 mm</option></select></label></div></details>}
- <details><summary>Price calculation</summary><div className="stack"><label>Document billing basis<select value={rule?pricedBasis:twoSided?'sheet':basis} disabled={!!batchEditor||twoSided||!!rule} onChange={e=>setBasis(e.target.value as typeof basis)}><option value="page">Per selected logical page</option><option value="sheet">Per physical sheet</option><option value="side">Per printed side</option>{method==='booklet'&&<option value="booklet">Per finished booklet</option>}</select></label><p className="subtle">Shop rates in Settings &gt; Pricing apply until a matching method rate is saved. Existing orders use their recorded total until the estimate is applied.</p><DocumentPricingSettings policy={policy} paper={paper} method={method} duplex={twoSided} ruleId={rule?.id} onSaved={loadPricing}/>{calculation&&<dl className="detail-list"><div><dt>Paper</dt><dd>{money(calculation.paperCost)}</dd></div><div><dt>Printing and setup</dt><dd>{money(calculation.estimatedPrintingCost)}</dd></div><div><dt>Finishing</dt><dd>{money(calculation.finishingCost)}</dd></div></dl>}
+ <details><summary>Price calculation</summary><div className="stack"><label>Document billing basis<select value={productRule||rule?pricedBasis:twoSided?'sheet':basis} disabled={!!batchEditor||twoSided||!!productRule||!!rule} onChange={e=>setBasis(e.target.value as typeof basis)}><option value="page">Per selected logical page</option><option value="sheet">Per physical sheet</option><option value="side">Per printed side</option>{method==='booklet'&&<option value="booklet">Per finished booklet</option>}</select></label><p className="subtle">Shop rates in Settings &gt; Pricing apply until a matching method rate is saved. Existing orders use their recorded total until the estimate is applied.</p>{options.documentMedia?<small>Edit this print rate in Settings ? Print Pricing.</small>:<DocumentPricingSettings policy={policy} paper={paper} method={method} duplex={twoSided} ruleId={rule?.id} onSaved={loadPricing}/>}{calculation&&<dl className="detail-list"><div><dt>Paper</dt><dd>{money(calculation.paperCost)}</dd></div><div><dt>Printing and setup</dt><dd>{money(calculation.estimatedPrintingCost)}</dd></div><div><dt>Finishing</dt><dd>{money(calculation.finishingCost)}</dd></div></dl>}
  {calculation?.files.map(item=><small key={item.id}>{files.find(file=>file.id===item.id)?.name}: {item.calculation.pricing?.units} billable units - {money(item.calculation.finalTotal)}</small>)}
 </div></details>
  {active&&<div className="actions"><label>Adjust order total - LKR<input type="number" min={active.paid/100} step=".01" value={quote} onChange={e=>setQuote(e.target.value)}/></label><label>Reason for price adjustment<input value={quoteReason} maxLength={500} onChange={e=>setQuoteReason(e.target.value)}/></label><Button className="secondary" disabled={!quote||quoteReason.trim().length<3||Math.round(Number(quote)*100)===active.total} onClick={()=>void run('quote',{id:active.id,total:Math.round(Number(quote)*100),reason:quoteReason},'Order total updated')}>Save total</Button></div>}

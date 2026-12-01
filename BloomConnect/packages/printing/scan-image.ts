@@ -123,6 +123,41 @@ export function estimateTextSkew({data,width,height}:Raster){
  return best>base*1.2&&Math.abs(angle)<9?-angle:0;
 }
 
+// A dark surround spans much of an edge. Require visible paper beyond it
+// before clearing the border so isolated strokes near the edge are retained.
+function clearDarkPhotoEdges(data:Uint8Array,out:Uint8ClampedArray,width:number,height:number){
+ for(const [lines,depth,lineStep,step,start] of [
+  [height,width,width,1,0],
+  [height,width,width,-1,width-1],
+  [width,height,1,width,0],
+  [width,height,1,-width,(height-1)*width]
+ ]){
+  const limit=Math.floor(depth*.12);
+  const runs=new Uint32Array(lines);
+  const paperEdges:number[]=[];
+  for(let line=0;line<lines;line++){
+   const edge=start+line*lineStep;
+   let length=0;
+   for(;length<limit;length++){
+    const i=(edge+length*step)*4;
+    if(data[i+3]<240||luminance(data,i)>65)break;
+   }
+   runs[line]=length;
+   const inside=(edge+length*step)*4;
+   if(length&&data[inside+3]>=240&&luminance(data,inside)>=140)paperEdges.push(length);
+  }
+  if(paperEdges.length*2<=lines)continue;
+  paperEdges.sort((a,b)=>a-b);
+  const thickness=paperEdges[Math.floor(paperEdges.length/2)];
+  for(let line=0;line<lines;line++){
+   const edge=start+line*lineStep;
+   for(let offset=0;offset<Math.min(runs[line],thickness);offset++){
+    const i=(edge+offset*step)*4;
+    out[i]=out[i+1]=out[i+2]=255;
+   }
+  }
+ }
+}
 export function cleanDocument(raster:Raster,s:ScanSettings,channels:3|4=3,preserveInk=false){
  const {data,width,height}=raster;
  const cols=Math.max(2,Math.ceil(width/112)),rows=Math.max(2,Math.ceil(height/112));
@@ -193,6 +228,7 @@ export function cleanDocument(raster:Raster,s:ScanSettings,channels:3|4=3,preser
    out[i+2]=255-(255-data[i+2]*(1-white)-(nearPaper?255:rb*255)*white)*contrast+s.brightness;
   }
  }
+ if(preserveInk&&channels===4&&white>0)clearDarkPhotoEdges(data,out,width,height);
  if(s.mode!=='bw'&&(s.denoise||s.sharpness)){
   const source=new Uint8ClampedArray(out),stride=width*channels;
   for(let y=1;y<height-1;y++)for(let x=1;x<width-1;x++){

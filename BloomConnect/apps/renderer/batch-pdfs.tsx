@@ -1,3 +1,4 @@
+import {findDocumentProductRate,printProducts} from '../../packages/printing/print-products';
 import {SkipAutoMessages} from './print-settings';
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {useQueryClient} from '@tanstack/react-query';
@@ -19,7 +20,7 @@ import type {PrinterCapabilities} from '../../packages/printing/windows';
 
 const defaults:BatchPdfFile={paper:'A4',copies:1,nup:1,colour:false,landscape:false,duplex:'auto',range:''};
 const settingsFor=(printer:string,file:BatchPdfFile)=>normalizedSettings({
- rotation:0,fit:'contain',layout:'single',...file,printer
+ rotation:0,fit:'contain',layout:'single',adaptiveRenderDpi:file.renderDpi===undefined,...file,printer
 });
 
 export type BatchPdfEditor={id:string;settings:ReturnType<typeof settingsFor>;apply:(settings:ReturnType<typeof settingsFor>)=>void};
@@ -101,7 +102,8 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
     const options=settingsFor(printer,file);
     const plan=planDocument(options,infos[id]);
     const method=options.booklet?'booklet':options.poster?.enabled?'poster':options.nup>1?'nup':'ordinary';
-    const policy=rules.find(rule=>rule.method===method&&rule.paper===file.paper&&rule.duplex===(file.duplex!=='simplex')&&(!rule.media||rule.media==='Default'))?.policy??documentPricing(data.settings!,file.duplex,'sheet',file.paper);
+    const productRule=options.documentMedia&&findDocumentProductRate(rules,file.paper,options.documentMedia,file.duplex!=='simplex');
+    const policy=productRule?.policy??rules.find(rule=>rule.method===method&&rule.paper===file.paper&&rule.duplex===(file.duplex!=='simplex')&&(!rule.media||rule.media==='Default'))?.policy??documentPricing(data.settings!,file.duplex,'sheet',file.paper);
     const mode=options.ink==='auto'||options.ink==='mixed'?'mixed':options.ink==='grayscale'?'grayscale':options.ink==='mono'?'mono':options.ink==='colour'||options.colour?'colour':'mono';
     const colourPages=[...new Set(plan.sides.flatMap(side=>side.placements.filter(p=>p.colour).map(p=>p.page)))];
     return {id,settings:{documentPages:infos[id].pages.length,selectedPages:plan.selected,copies:options.copies,paper:options.paper,
@@ -266,6 +268,10 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    {currentFile?<><strong className="batch-pdf-file">{currentFile.name}</strong>
    {!editorOpen&&<>
     <fieldset className="form-grid" disabled={busy||!!orderId}>
+     <label>Print type<select value={printProducts.find(product=>product.media===currentSettings.documentMedia&&product.paper===currentSettings.paper)?.label??''} onChange={e=>{
+      const product=printProducts.find(item=>item.label===e.target.value);
+      updateCurrent({documentMedia:product?.media,...(product&&{paper:product.paper,customPaper:undefined,colour:true,ink:'legacy' as const})});
+     }}><option value="">Standard document</option>{printProducts.map(product=><option key={product.label}>{product.label}</option>)}</select></label>
      <label>Paper size<select value={currentSettings.paper} onChange={e=>updateCurrent({paper:e.target.value as BatchPdfFile['paper']})}>{paperNames.filter(paper=>paper!=='Custom'||currentSettings.customPaper).map(paper=><option key={paper}>{paper}</option>)}</select></label>
      <label>Copies<input type="number" min={1} max={100} value={currentSettings.copies} onChange={e=>updateCurrent({copies:Math.min(100,Math.max(1,Math.trunc(e.target.valueAsNumber||1)))})}/></label>
      <label>Ink<select value={currentSettings.ink&&currentSettings.ink!=='legacy'?currentSettings.ink:currentSettings.colour?'colour':'mono'} onChange={e=>{const ink=e.target.value as BatchPdfFile['ink'];updateCurrent({ink,colour:ink==='colour'})}}>

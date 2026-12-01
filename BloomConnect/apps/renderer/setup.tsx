@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
 import {useForm} from 'react-hook-form';
 import {Archive,Cloud} from 'lucide-react';
 import {useWorkspace} from './state';
@@ -7,8 +7,10 @@ import {AboutPage,SupportCard} from './about';
 import {SoftwareUpdates} from './software-updates';
 import {AutoReplies} from './automation';
 import {paperSizes} from '../../packages/printing/paper';
-import {paperRateSizes} from '../../packages/printing/calculation';
-import type {Input} from '../../packages/shared/contracts';
+import {documentPricing,paperRateSizes} from '../../packages/printing/calculation';
+import {effectivePhotoPricing} from '../../packages/printing/photo-pricing';
+import {findProductRate,printProducts} from '../../packages/printing/print-products';
+import type {Input,PricingRule} from '../../packages/shared/contracts';
 import {Badge,Button,Empty,Panel,PrinterSelect,PrinterPropertiesButton,useData} from './context';
 export function Brand(){return <div className="brand"><img src={import.meta.env.BASE_URL+'bloomconnect-logo.png'} width={33} height={33} alt="BloomConnect logo"/><div>BloomConnect<small>SHOP WORKSPACE</small></div></div>}
 function CloudSetup(){
@@ -78,27 +80,34 @@ export function BackupPage(){
  return <Panel className="stack backup-panel"><div className="section-icon"><Archive size={21}/></div><h2>Back up this workspace</h2><p>Save a copy of your SQLite database and document files to a folder you choose.</p><div className="actions"><Button onClick={()=>void run('backup',null)}>Save backup</Button></div></Panel>;
 }
 const settingsSections=['General','Printers & Printing','Paper Sizes & Print Presets','Print Pricing','WhatsApp Connection','Automatic Replies','Customer & Order Settings','Notifications','Data & Backup','Appearance','Help & Support','About BloomConnect'];
+const rateFields=[['mono','One-sided black & white'],['colour','One-sided colour'],['duplexMono','Double-sided black & white'],['duplexColour','Double-sided colour']] as const;
+type SheetRates=Partial<Record<typeof rateFields[number][0],number>>&{samePrice?:boolean};
+function SheetRateFields({label,rates,fallback,change,hint,disabled}:{
+ label:string;rates:SheetRates;fallback:Required<Omit<SheetRates,'samePrice'>>;
+ change:(value:SheetRates)=>void;hint?:string;disabled?:boolean;
+}){
+ return <fieldset className="form-grid paper-rate-group" disabled={disabled}><legend>{label}</legend>
+  <label className="check paper-rate-same"><input type="checkbox" checked={rates.samePrice??false} onChange={e=>change({...rates,samePrice:e.target.checked})}/> Same price per sheet for one-sided and double-sided</label>
+  {hint&&<small className="paper-rate-same">{hint}</small>}
+  {rateFields.map(([key,title])=>{
+   const source=key==='duplexMono'?'mono':key==='duplexColour'?'colour':undefined;
+   const same=!!source&&!!rates.samePrice;
+   const suggested=source?rates[source]??fallback[key]:fallback[key];
+   const value=same&&source?rates[source]??fallback[source]:rates[key];
+   return <label key={key}>{title} (LKR)<input type="number" min="0" max="1000000" step=".01" disabled={same}
+    value={value===undefined?'':value/100} placeholder={(suggested/100).toFixed(2)}
+    onChange={e=>change({...rates,[key]:e.target.value===''?undefined:Math.round(e.target.valueAsNumber*100)})}/></label>;
+  })}
+ </fieldset>;
+}
 function PaperPrices({draft,update}:{draft:Input<'setup'>;update:(value:Partial<Input<'setup'>>)=>void}){
- const fields=[['mono','One-sided black & white'],['colour','One-sided colour'],['duplexMono','Double-sided black & white'],['duplexColour','Double-sided colour']] as const;
  return <section className="stack">
   <h3>Document rates by paper size</h3>
   <small>Enter LKR per sheet of paper. A double-sided sheet uses the double-sided rate once, covering both faces. Blank fields use the rates shown.</small>
-  {paperRateSizes.map(paper=>{
-   const rates=draft.paperRates?.[paper];
-   return <fieldset key={paper} className="form-grid paper-rate-group"><legend>{paper}</legend>
-    <label className="check paper-rate-same"><input type="checkbox" checked={rates?.samePrice??false} onChange={e=>update({paperRates:{...draft.paperRates,[paper]:{...rates,samePrice:e.target.checked}}})}/> Same price per sheet for one-sided and double-sided</label>
-    {paper==='A4'&&<small className="paper-rate-same">For LKR 10 either way, enter 10 under one-sided and select Same price. For LKR 8 one-sided and LKR 15 double-sided, clear Same price and enter both rates.</small>}
-    {fields.map(([key,label])=>{
-     const duplex=key==='duplexMono'||key==='duplexColour';
-     const same=duplex&&rates?.samePrice;
-     const fallback=key==='duplexMono'?rates?.mono??(same?draft.mono:draft.duplexMono??draft.mono):key==='duplexColour'?rates?.colour??(same?draft.colour:draft.duplexColour??draft.colour):draft[key];
-     return <label key={key}>{label} (LKR)<input type="number" min="0" max="1000000" step=".01" disabled={same} value={same?fallback/100:rates?.[key]===undefined?'':rates[key]/100}
-      placeholder={(fallback/100).toFixed(2)} onChange={e=>update({paperRates:{...draft.paperRates,[paper]:{
-       ...rates,[key]:e.target.value===''?undefined:Math.round(e.target.valueAsNumber*100)
-      }}})}/></label>;
-    })}
-   </fieldset>;
-  })}
+  {paperRateSizes.map(paper=><SheetRateFields key={paper} label={paper} rates={draft.paperRates?.[paper]??{}}
+   fallback={{mono:draft.mono,colour:draft.colour,duplexMono:draft.duplexMono??draft.mono,duplexColour:draft.duplexColour??draft.colour}}
+   change={rates=>update({paperRates:{...draft.paperRates,[paper]:rates}})}
+   hint={paper==='A4'?'For LKR 10 either way, enter 10 under one-sided and select Same price. For LKR 8 one-sided and LKR 15 double-sided, clear Same price and enter both rates.':undefined}/>)}
  </section>;
 }
 export function Settings(){
@@ -116,7 +125,7 @@ export function Settings(){
  else if(section==='Data & Backup')content=<div className="stack"><BackupPage/><Panel className="stack"><h2>Workspace storage</h2><dl className="detail-list"><div><dt>Documents</dt><dd>{data.attachments.length}</dd></div><div><dt>Ready to open</dt><dd>{data.attachments.filter(file=>file.status==='Ready').length}</dd></div><div><dt>Imported data</dt><dd>{(data.attachments.reduce((sum,file)=>sum+file.bytes,0)/1048576).toFixed(1)} MB</dd></div></dl></Panel></div>;
  else if(section==='Paper Sizes & Print Presets')content=<Panel className="stack"><h2>{section}</h2><p>Choose a printer, check its available paper forms, and manage saved presets under Advanced in Print Studio.</p><div className="actions"><Button onClick={()=>go('Print Studio')}>Open Print Studio</Button></div><details><summary>Standard paper sizes</summary><dl className="detail-list">{Object.entries(paperSizes).map(([name,[width,height]])=><div key={name}><dt>{name}</dt><dd>{width} ? {height} mm</dd></div>)}</dl></details></Panel>;
  else if(section==='Customer & Order Settings')content=<Panel className="stack"><h2>{section}</h2><p>Manage customer records, print orders and payment information from their existing pages.</p><div className="actions">{['Customers','Orders','Payments'].map(view=><Button key={view} className="secondary" onClick={()=>go(view)}>{view}</Button>)}</div></Panel>;
- else content=<Panel><form className="stack settings-form" onSubmit={e=>{e.preventDefault();if(editable)void run('setup',draft,'Settings saved')}}><h2>{section}</h2>
+ else content=<div className="stack"><Panel><form className="stack settings-form" onSubmit={e=>{e.preventDefault();if(editable)void run('setup',draft,'Settings saved')}}><h2>{section}</h2>
  {section==='General'&&<><label>Shop name<input required maxLength={160} value={draft.shop} onChange={e=>update({shop:e.target.value})}/></label><Language draft={draft} update={update}/></>}
  {section==='Appearance'&&<label className="check"><input type="checkbox" role="switch" checked={dark} onChange={e=>set({dark:e.target.checked})}/> Dark theme</label>}
  {section==='Printers & Printing'&&<>
@@ -133,8 +142,55 @@ export function Settings(){
  {section==='Print Pricing'&&<><Prices draft={draft} update={update}/><PaperPrices draft={draft} update={update}/></>}
  {section==='Notifications'&&(notifications.length?<ActivityList entries={notifications}/>:<Empty title="No operator notifications"/>)}
  {editable&&<div className="actions"><Button type="submit">Save preferences</Button></div>}
- </form></Panel>;
+ </form></Panel>{section==='Print Pricing'&&<ProductPrices/>}</div>;
  return <div className="settings-layout"><SettingsNav value={section} change={select}/><div className="settings-content">{content}</div></div>;
+}
+type PrintProduct=typeof printProducts[number];
+function ProductPrices(){
+ const {error}=useData();
+ const [rules,setRules]=useState<PricingRule[]>();
+ const load=async()=>setRules(await window.bloom.call('pricingRules',null));
+ useEffect(()=>{void load().catch(error)},[]);
+ return <Panel className="stack settings-form"><h2>Laser and photo print rates</h2>
+  <small>Enter LKR per sheet. Double-sided rates cover both faces. Blank fields use the rates shown.</small>
+  {rules&&printProducts.map(product=><ProductRateForm key={product.label} product={product} rules={rules} reload={load}/>)}
+ </Panel>;
+}
+function ProductRateForm({product,rules,reload}:{product:PrintProduct;rules:PricingRule[];reload:()=>Promise<void>}){
+ const {data,run,error}=useData();
+ const single=findProductRate(rules,product,false),double=findProductRate(rules,product,true);
+ const [rates,setRates]=useState<SheetRates>(()=>({
+  mono:single?.policy.mono,colour:single?.policy.colour,duplexMono:double?.policy.mono,duplexColour:double?.policy.colour,
+  samePrice:!!single&&!!double&&single.policy.mono===double.policy.mono&&single.policy.colour===double.policy.colour
+ }));
+ const [dirty,setDirty]=useState(false),[busy,setBusy]=useState(false);
+ const shop=data.settings!;
+ const fallbackPolicy=(duplex:'simplex'|'auto')=>product.method==='photo'
+  ?effectivePhotoPricing(undefined,shop,duplex).policy:documentPricing(shop,duplex,'sheet',product.paper);
+ const one=fallbackPolicy('simplex'),two=fallbackPolicy('auto');
+ const fallback={mono:one.mono,colour:one.colour,duplexMono:two.mono,duplexColour:two.colour};
+ async function save(){
+  setBusy(true);
+  try{
+   const mono=rates.mono??fallback.mono,colour=rates.colour??fallback.colour;
+   const duplexMono=rates.samePrice?mono:rates.duplexMono??rates.mono??fallback.duplexMono;
+   const duplexColour=rates.samePrice?colour:rates.duplexColour??rates.colour??fallback.duplexColour;
+   const entries=([[false,single,mono,colour],[true,double,duplexMono,duplexColour]] as const)
+    .map(([duplex,existing,blackAndWhite,colourRate]):Input<'savePricingRule'>=>({
+     id:existing?.id,name:product.label+' - '+(duplex?'Double-sided':'One-sided'),
+     paper:product.paper,media:product.media,method:product.method,duplex,policy:{basis:'sheet',mono:blackAndWhite,colour:colourRate}
+    }));
+   if(!await run('savePricingRules',entries,'Print rates saved'))return;
+   setRates({...rates,mono,colour,duplexMono,duplexColour});
+   setDirty(false);
+  }catch(e){error(e)}finally{
+   try{await reload()}catch(e){error(e)}finally{setBusy(false)}
+  }
+ }
+ return <form className="stack" onSubmit={e=>{e.preventDefault();void save()}}>
+  <SheetRateFields label={product.label} rates={rates} fallback={fallback} change={next=>{setRates(next);setDirty(true)}} disabled={busy}/>
+  <div className="actions"><Button type="submit" disabled={busy||!dirty}>{busy?'Saving...':'Save rates'}</Button></div>
+ </form>;
 }
 function SettingsNav({value,change}:{value:string;change:(value:string)=>void}){
  return <nav aria-label="Settings sections" className="panel settings-nav">{settingsSections.map(section=><button key={section} type="button" aria-current={section===value?'page':undefined} onClick={()=>change(section)}>{section}</button>)}</nav>;

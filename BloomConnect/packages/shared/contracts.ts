@@ -13,6 +13,7 @@ const photoCrop=z.object({x:z.number().min(0).max(.99),y:z.number().min(0).max(.
 export const stages = ['New','Awaiting Confirmation','Processing','Ready to Print','Printing','Ready for Pickup','Completed','Cancelled','Failed'] as const;
 export const triggers = ['message','keyword','pdf','image','document','print-completed','payment-completed','pickup','files-received','order-created','printing-started','collected','ready-to-print','print-queued','price-confirmed'] as const;
 export const actions = ['order','notify','label','reply'] as const;
+const pricingRuleSchema=z.object({media:z.string().trim().min(1).max(80).optional(),id:id.optional(),name:label,paper:z.enum(paperNames),method:z.enum(['ordinary','nup','booklet','photo','poster']),duplex:z.boolean(),policy:calculationSchema.shape.pricing.unwrap()});
 export const schemas = {
   appInfo:z.null(),
   supportAction:z.object({action:z.enum(supportActions)}).strict(),
@@ -32,7 +33,7 @@ export const schemas = {
   manualContinue:z.object({token:id,reinserted:z.literal(true),reverseStack:z.boolean(),rotateBack:z.boolean()}),
   manualCancel:z.object({token:id}),
   printPresets:z.null(),savePrintPreset:z.object({id:id.optional(),name:label,settings:printSettingsSchema}),deletePrintPreset:z.object({id}),setDefaultPrintPreset:z.object({id:id.nullable()}),
-  pricingRules:z.null(),savePricingRule:z.object({media:z.string().trim().min(1).max(80).optional(),id:id.optional(),name:label,paper:z.enum(paperNames),method:z.enum(['ordinary','nup','booklet','photo','poster']),duplex:z.boolean(),policy:calculationSchema.shape.pricing.unwrap()}),deletePricingRule:z.object({id}),
+  pricingRules:z.null(),savePricingRule:pricingRuleSchema,savePricingRules:z.array(pricingRuleSchema).length(2),deletePricingRule:z.object({id}),
   notificationLog:z.null(),
   snapshot:z.null(), printers:z.null(), logout:z.null(), webConnect:z.null(),webSync:z.null(),webChatSync:z.object({id}), backup:z.null(),
   setup:z.object({shop:label,language:z.enum(['en','si']),printer:z.string().max(512),mono:cents,colour:cents,photo:cents,duplexMono:cents.optional(),duplexColour:cents.optional(),paperRates:paperDocumentRatesSchema.optional()}),

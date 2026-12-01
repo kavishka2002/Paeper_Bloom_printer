@@ -1,5 +1,5 @@
 import {storeDownload,identifyLargeMedia,storedMediaName,removePartialDownloads} from './media-storage';
-import {effectivePhotoPricing,findPhotoPricing,quotePhotos} from '../printing/photo-pricing';
+import {effectivePhotoPricing,findPhotoPricing,isNamedPrintProduct,quotePhotos} from '../printing/photo-pricing';
 import {convertOfficeDocument,officeDocument,officeExtensions} from '../printing/office';
 import {Worker} from 'node:worker_threads';
 import {scanSettingsSchema,type ScanPreview} from '../shared/scan';
@@ -184,7 +184,7 @@ function createOrder(input:Input<'order'>){
     const documents=ids.map(id=>{const a=row<Attachment>('SELECT * FROM attachments WHERE id=?',id)!;return {id,mime:a.mime,pages:[{widthMm:1,heightMm:1,blank:false,ink:'colour',coverage:1}]} as DocumentInfo});
     const plan=planPhotos(photoOptions,documents),shop=store.setting<Input<'setup'>>('shop');
     if(!shop)throw new Error('Configure shop photo pricing first.');
-    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],photoOptions)?.policy,shop,photoOptions.duplex);
+    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],photoOptions)?.policy,shop,photoOptions.duplex,isNamedPrintProduct(photoOptions));
     const quote=quotePhotos(plan,policy),photoTotal=quote.total;
     photoSnapshot={sides:plan.sides,photoCount:plan.photoCount,physicalSheets:quote.physicalSheets,quote,rate:shop.photo,total:photoTotal,created:now()};
     if(ids.length===input.files.length&&!input.calculations&&input.price*input.copies!==photoTotal)throw new Error('Photo price changed. Refresh the layout and configured shop rate before saving.');
@@ -837,6 +837,16 @@ const handlers:HandlerMap={
   setDefaultPrintPreset({id}){if(id&&!(store.setting<{id:string}[]>('printPresets')??defaultPresets()).some(p=>p.id===id))throw new Error('Preset not found.');store.save('defaultPrintPreset',id)},
   pricingRules(){return store.setting('printPricingRules')??[]},
   savePricingRule(input){const values=store.setting<{id:string}[]>('printPricingRules')??[];const value={...input,id:input.id??randomUUID()};store.save('printPricingRules',[...values.filter(p=>p.id!==value.id),value]);store.audit('Pricing rule saved',value.name)},
+  savePricingRules(input){return store.atomic(()=>{
+    let rules=store.setting<(Input<'savePricingRule'>&{id:string})[]>('printPricingRules')??[];
+    for(const rate of input){
+      const existing=rules.find(rule=>rule.paper===rate.paper&&rule.method===rate.method&&rule.media===rate.media&&rule.duplex===rate.duplex);
+      const value={...rate,id:rate.id??existing?.id??randomUUID()};
+      rules=[...rules.filter(rule=>rule.id!==value.id),value];
+      store.audit('Pricing rule saved',value.name);
+    }
+    store.save('printPricingRules',rules);
+  })},
   deletePricingRule({id}){const values=store.setting<{id:string}[]>('printPricingRules')??[];store.save('printPricingRules',values.filter(p=>p.id!==id))},
   snapshot,setup(input){store.atomic(()=>{store.save('shop',input);run('INSERT INTO shops VALUES (1,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',input.shop);store.audit('Settings saved',input.shop)})},
   webConnect:connectWeb,
@@ -1001,7 +1011,7 @@ const handlers:HandlerMap={
     for(const file of files)run('INSERT OR IGNORE INTO print_job_files VALUES (?,?)',id,file);
     run('INSERT INTO print_order_config VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET settings=excluded.settings',id,JSON.stringify(printSettings));
     run('UPDATE print_jobs SET total=?,paper=?,colour=?,copies=? WHERE id=?',total,printSettings.paper,+printSettings.colour,printSettings.copies,id);
-    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],printSettings)?.policy,shop,printSettings.duplex);
+    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],printSettings)?.policy,shop,printSettings.duplex,isNamedPrintProduct(printSettings));
     const quote=quotePhotos(plan,policy);
     store.save('photoLayout:'+id,{sides:plan.sides,photoCount:plan.photoCount,physicalSheets:quote.physicalSheets,quote,rate:shop.photo,total:quote.total,created:now()});
     store.audit('Photo order updated',id+' - '+reason+' - total '+previous.total+' to '+total);

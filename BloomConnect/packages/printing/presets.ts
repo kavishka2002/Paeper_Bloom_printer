@@ -8,5 +8,5 @@ export function defaultPresets(){
   ['PPT 6 Slides Duplex',{nup:6,duplex:'longEdge'}],['PDF 8-up',{nup:8}],
   ['A5 to A6 Booklet',{paper:'A5',booklet:true,nup:2,duplex:'shortEdge',landscape:true}],
   ['Manual Duplex Booklet',{booklet:true,nup:2,duplex:'manualShortEdge',landscape:true}]);
- return entries.map(([name,settings],i)=>({id:'default-'+i,name,settings:printSettingsSchema.parse({...base,...settings})}));
+ return entries.map(([name,settings],i)=>({id:'default-'+i,name,settings:printSettingsSchema.parse({...base,adaptiveRenderDpi:settings.renderDpi===undefined,...settings})}));
 }

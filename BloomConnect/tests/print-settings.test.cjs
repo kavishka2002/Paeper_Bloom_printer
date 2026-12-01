@@ -1,5 +1,5 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');const {buildSync}=require('esbuild');
-const code=buildSync({stdin:{contents:"export * from './packages/printing/plan';export * from './packages/printing/duplex';export * from './packages/printing/image-processing';export * from './packages/printing/photo-pricing';export * from './packages/printing/settings';export * from './packages/printing/raster-budget';export {canPrintWithoutCapabilities,submissionDuplex,validateSubmissionPrinter} from './packages/printing/capabilities';export {validatePrinter} from './packages/printing/windows';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text;
+const code=buildSync({stdin:{contents:"export * from './packages/printing/plan';export * from './packages/printing/duplex';export * from './packages/printing/image-processing';export * from './packages/printing/photo-pricing';export * from './packages/printing/print-products';export * from './packages/printing/settings';export * from './packages/printing/raster-budget';export {canPrintWithoutCapabilities,submissionDuplex,validateSubmissionPrinter} from './packages/printing/capabilities';export {validatePrinter} from './packages/printing/windows';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text;
 const mod={exports:{}};new Function('module','exports','require',code)(mod,mod.exports,require);
 const {sharpenPixels,enhancePixels,effectiveDpi,effectivePhotoPricing,quotePhotos,photoSizeKey,planPhotos,reorderPhotoFrames,tightPhotoFrame,constrainPhotoFrame,planDocument,plannedOutput,placementGeometry,analysePixels,normalizedSettings,validatePrinter}=mod.exports;
 const base={printer:'Test',paper:'A4',copies:1,colour:false,landscape:false,duplex:'simplex',range:'',rotation:0,fit:'contain',layout:'single'};
@@ -331,4 +331,22 @@ test('sharpening changes only the disposable raster with bounded settings',()=>{
  const pixels=new Uint8ClampedArray(3*3*4).fill(100);for(let i=3;i<pixels.length;i+=4)pixels[i]=255;pixels[16]=pixels[17]=pixels[18]=150;
  const original=new Uint8ClampedArray(pixels);sharpenPixels(pixels,3,3,0);assert.deepEqual(pixels,original);sharpenPixels(pixels,3,3,100);assert.equal(pixels[16],200);assert.equal(pixels[19],255);assert.equal(pixels[0],100);
  assert.throws(()=>sharpenPixels(pixels,3,3,101));
+});
+
+test('named print rates select the exact stock, paper size, and side mode',()=>{
+ const {printProducts,findProductRate,findDocumentProductRate,findPhotoPricing,isNamedPrintProduct}=mod.exports;
+ const rules=printProducts.flatMap((product,index)=>[false,true].map(duplex=>({
+  ...product,duplex,policy:{basis:'sheet',mono:index*100+Number(duplex)*25,colour:index*100+Number(duplex)*25}
+ })));
+ const shop={photo:500,mono:100,colour:1000};
+ for(const [index,product] of printProducts.entries())for(const duplex of [false,true]){
+  const settings={paper:product.paper,photoMedia:product.media,duplex:duplex?'auto':'simplex'};
+  const rule=findProductRate(rules,product,duplex);
+  const photoRule=findPhotoPricing(rules,settings);
+  assert.equal(photoRule,rule);
+  assert.equal(findDocumentProductRate(rules,product.paper,product.media,duplex),rule);
+  const {policy}=effectivePhotoPricing(photoRule.policy,shop,settings.duplex,isNamedPrintProduct(settings));
+  assert.equal(policy.colour,index*100+Number(duplex)*25);
+ }
+ assert.equal(findPhotoPricing(rules,{paper:'A4',photoMedia:'Default',duplex:'simplex'}),undefined);
 });

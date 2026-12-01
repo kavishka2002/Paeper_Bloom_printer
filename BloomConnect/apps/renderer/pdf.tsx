@@ -156,7 +156,7 @@ export async function renderPlannedSide(source:Source,info:DocumentInfo,plan:Doc
       if(placement.poster){
         const viewport=page.getViewport({scale:ppm*25.4/72*placement.poster.scale,rotation:page.rotate+placement.rotation});
         scratch.width=Math.ceil(placement.box.width*ppm);scratch.height=Math.ceil(placement.box.height*ppm);
-        await page.render({canvas:scratch,viewport,transform:[1,0,0,1,-placement.poster.x*ppm,-placement.poster.y*ppm]}).promise;
+        await page.render({canvas:scratch,viewport,intent:'print',transform:[1,0,0,1,-placement.poster.x*ppm,-placement.poster.y*ppm]}).promise;
         draw=placement.box;
       }else{
         const natural=page.getViewport({scale:1,rotation:page.rotate+geometry.rotation});
@@ -164,7 +164,7 @@ export async function renderPlannedSide(source:Source,info:DocumentInfo,plan:Doc
         const viewport=page.getViewport({scale,rotation:page.rotate+geometry.rotation});
         if(viewport.width*viewport.height>20000000)throw new Error('Scaled source exceeds the safe raster limit. Reduce scale or DPI.');
         scratch.width=Math.max(1,Math.ceil(viewport.width));scratch.height=Math.max(1,Math.ceil(viewport.height));
-        await page.render({canvas:scratch,viewport}).promise;
+        await page.render({canvas:scratch,viewport,intent:'print'}).promise;
       }
       page.cleanup();
     }else{
@@ -201,7 +201,11 @@ export async function renderPlannedSide(source:Source,info:DocumentInfo,plan:Doc
       const x=(draw.x+draw.width/2)*ppm,y=(draw.y+draw.height/2)*ppm;
       ctx.translate(x,y);ctx.rotate(s.scanDeskew*Math.PI/180);ctx.translate(-x,-y);
     }
-    ctx.filter=`brightness(${edit?.brightness??s.brightness}%) contrast(${edit?.contrast??s.contrast}%) saturate(${edit?.saturation??100}%)${edit?.ink==='sepia'?' sepia(1)':placement.colour?'':' grayscale(1)'}`;
+    const brightness=edit?.brightness??s.brightness,contrast=edit?.contrast??s.contrast,saturation=edit?.saturation??100;
+    const inkFilter=edit?.ink==='sepia'?'sepia(1)':placement.colour?'':'grayscale(1)';
+    const filters=[brightness===100?'':`brightness(${brightness}%)`,contrast===100?'':`contrast(${contrast}%)`,
+      saturation===100?'':`saturate(${saturation}%)`,inkFilter].filter(Boolean);
+    if(filters.length)ctx.filter=filters.join(' ');
     ctx.drawImage(scratch,draw.x*ppm,draw.y*ppm,draw.width*ppm,draw.height*ppm);ctx.restore();
     scratch.width=0;scratch.height=0;
     const box=placement.cutBox??placement.box;
@@ -407,7 +411,7 @@ export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=
    <select aria-label="Preview zoom" value={zoom} onChange={e=>setZoom(Number(e.target.value))}><option value={75}>75%</option><option value={100}>Fit</option><option value={125}>125%</option><option value={150}>150%</option><option value={200}>200%</option></select></div></div>;
 }
 export async function preparePrint(){
-  let singleSource:Source|undefined;
+  let inspectedSource:Source|undefined;
   try{
     const {input,files,testDuplex}=await window.printView.load();
     const options=normalizedSettings(input),root=document.getElementById('root')!;
@@ -438,11 +442,25 @@ export async function preparePrint(){
     }
     const all=[] as {file:{id:string};info:DocumentInfo;plan:DocumentPlan;sides:PlannedSide[]}[];
     const photoFiles=files.filter(file=>!!options.photoItems[file.id]);
-    if(photoFiles.length){const infos=await Promise.all(photoFiles.map(f=>inspectDocument(f.id))),plan=planPhotos(options,infos);all.push({file:photoFiles[0],info:infos[0],plan,sides:plannedOutput(plan)})}
-    for(const file of files.filter(f=>!options.photoBatch&&!options.photoItems[f.id])){
-      // Keep one source open so single-file jobs can reuse the PDF worker after inspection.
-      if(files.length===1)singleSource=await openSource(file.id,true);
-      const info=await inspectDocument(file.id,needsPixelAnalysis(options),singleSource),plan=planDocument({...options,copies:options.fileCopies[file.id]??options.copies},info);
+    const images=new Map<string,HTMLImageElement>();
+    if(photoFiles.length){
+      const infos=await Promise.all(photoFiles.map(async (file,index)=>{
+        if(index>=2)return inspectDocument(file.id);
+        const source=await openSource(file.id);
+        try{
+          if(source.img)images.set(file.id,source.img);
+          return await inspectDocument(file.id,true,source);
+        }finally{await source.close()}
+      }));
+      const plan=planPhotos(options,infos);
+      all.push({file:photoFiles[0],info:infos[0],plan,sides:plannedOutput(plan)});
+    }
+    const documents=files.filter(file=>!options.photoBatch&&!options.photoItems[file.id]);
+    for(const file of documents){
+      // Retain one source so the first document can reuse its loaded worker or image.
+      const source=file===documents[0]?await openSource(file.id,true):undefined;
+      if(source)inspectedSource=source;
+      const info=await inspectDocument(file.id,needsPixelAnalysis(options),source),plan=planDocument({...options,copies:options.fileCopies[file.id]??options.copies},info);
       if(plan.needsConfirmation)throw new Error('Confirm uncertain colour analysis before printing.');
       all.push({file,info,plan,sides:plannedOutput(plan)});
     }
@@ -454,10 +472,12 @@ export async function preparePrint(){
     const renderDpi=fitRasterDpi(dimensions,options.renderDpi);
     const style=document.createElement('style');style.textContent=`@page{size:${width}mm ${height}mm;margin:0}html,body,#root{margin:0;background:white!important}.sheet{width:${width}mm;height:${height}mm;break-after:page;overflow:hidden}.sheet:last-child{break-after:auto}.sheet canvas{display:block;width:100%;height:100%}`;document.head.append(style);
     const faces:boolean[]=[];let hasColour=false;
+    const sheets=document.createDocumentFragment();
     for(const item of all){
-      const source=item.plan.settings.photoBatch||item.sides.some(side=>side.placements.some(p=>p.file))?undefined:singleSource??await openSource(item.file.id,true);
+      const source=item.plan.settings.photoBatch||item.sides.some(side=>side.placements.some(p=>p.file))?undefined:
+        item.file===documents[0]&&inspectedSource?inspectedSource:await openSource(item.file.id,true);
+      if(source&&source===inspectedSource)inspectedSource=undefined;
       const plan={...item.plan,settings:{...item.plan.settings,renderDpi}};
-      const images=new Map<string,HTMLImageElement>();
       // The copy planner repeats the same side objects in submission order.
       const renderedSides=new Map<PlannedSide,HTMLCanvasElement>();
       try{
@@ -473,17 +493,18 @@ export async function preparePrint(){
             else await renderPhotoSheet(plan,side,canvas,images);
             if(plan.settings.copies>1)renderedSides.set(side,canvas);
           }
-          sheet.append(canvas);root.append(sheet);faces.push(side.back);hasColour||=side.ink==='colour';
+          sheet.append(canvas);sheets.append(sheet);faces.push(side.back);hasColour||=side.ink==='colour';
         }
-      }finally{if(source!==singleSource)await source?.close()}
+      }finally{await source?.close()}
     }
-    const preparedSource=singleSource;
-    singleSource=undefined;
+    root.append(sheets);
+    const preparedSource=inspectedSource;
+    inspectedSource=undefined;
     await preparedSource?.close();
-    Object.assign(window,{__printManifest:{widthMm:width,heightMm:height,faces,hasColour,sides:dimensions.length,renderDpi,requestedDpi:options.renderDpi}});
+    Object.assign(window,{__printManifest:{widthMm:width,heightMm:height,faces,hasColour,sides:dimensions.length,renderDpi,requestedDpi:options.adaptiveRenderDpi?undefined:options.renderDpi}});
     window.printView.done('');
   }catch(error){
-    await singleSource?.close().catch(()=>{});
+    await inspectedSource?.close().catch(()=>{});
     window.printView.done(error instanceof Error?error.message:'Could not prepare print layout.');
   }
 }

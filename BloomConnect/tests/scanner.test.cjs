@@ -87,6 +87,22 @@ test('photo print lightening brightens paper without clipping faint ink to white
  assert.equal(maximum[ink+3],255);
 });
 
+test('photo paper lightening whites out a dark surround and keeps dark text',()=>{
+ const width=160,height=120,data=new Uint8Array(width*height*4);
+ for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+  const level=x<8||x>=width-8||y<6||y>=height-6||y===45&&x>=8&&x<80?25:190;
+  data.set([level,level,level,255],(y*width+x)*4);
+ }
+ const result=cleanDocument({data,width,height},{...preset,white:55,shadow:100,denoise:0,sharpness:0},4,true).data;
+ const pixel=(x,y)=>result[(y*width+x)*4];
+ assert.equal(pixel(0,0),255);
+ assert.equal(pixel(2,60),255);
+ assert.equal(pixel(80,119),255);
+ assert.equal(pixel(159,119),255);
+ assert.equal(pixel(8,45),25);
+ assert.equal(pixel(45,45),25);
+});
+
 test('combined scan PDF preserves page order and A4 orientation',async()=>{
  const {getDocument}=await import('pdfjs-dist/legacy/build/pdf.mjs');
  const portrait=raster(80,120,()=>[210,230,250]),landscape=raster(120,80,()=>[255,245,220]);
