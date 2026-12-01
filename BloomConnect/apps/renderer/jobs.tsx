@@ -304,7 +304,7 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
   setAdvanced(prior=>({...prior,documentMedia:product?.media,...(product&&{customPaper:undefined,ink:'legacy' as const})}));
   if(product){setPaper(product.paper);setColour(true)}
  }}><option value="">Standard document</option>{printProducts.map(product=><option key={product.label}>{product.label}</option>)}</select></label>
- <label>Paper<select value={paper} disabled={!!matched} onChange={e=>{const value=e.target.value as typeof paper;setPaper(value);if(value==='Custom'&&!advanced.customPaper)setAdvanced(prior=>({...prior,customPaper:{widthMm:210,heightMm:297}}))}}>{paperNames.map(value=><option key={value}>{value}</option>)}</select></label>
+ <label>Paper<select aria-label="Paper" value={paper} disabled={!!matched} onChange={e=>{const value=e.target.value as typeof paper;setPaper(value);if(value==='Custom'&&!advanced.customPaper)setAdvanced(prior=>({...prior,customPaper:{widthMm:210,heightMm:297}}))}}>{paperNames.map(value=><option key={value}>{value}</option>)}</select></label>
  <label>Copies<input type="number" min="1" max="100" required value={copies} onChange={e=>setCopies(Number(e.target.value))}/></label>
  <label>Ink<select value={advanced.ink==='grayscale'?'grayscale':colour?'colour':'mono'} onChange={e=>{const value=e.target.value;setColour(value==='colour');setAdvanced(prior=>({...prior,ink:value==='grayscale'?'grayscale':'legacy'}))}}><option value="mono">Black &amp; white</option><option value="grayscale">Grayscale</option><option value="colour">Colour</option></select></label>
 </div>

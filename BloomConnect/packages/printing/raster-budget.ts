@@ -13,6 +13,19 @@ export function defaultDocumentDpi(paper:Paper,custom?:{widthMm:number;heightMm:
  return width*height*(300/25.4)**2<=20_000_000?300:150;
 }
 
+export function printBatchEnd(dimensions:readonly (readonly [number,number])[],offset:number,dpi:number,paired:boolean,sideLimit=200){
+ const group=paired?2:1;
+ let end=offset,pixels=0;
+ while(end<dimensions.length&&end-offset+group<=sideLimit){
+  const next=Math.min(end+group,dimensions.length);
+  let groupPixels=0;
+  for(let index=end;index<next;index++)groupPixels+=rasterPixels(...dimensions[index],dpi);
+  if(end>offset&&pixels+groupPixels>maxRasterPixels)break;
+  pixels+=groupPixels;end=next;
+ }
+ return end;
+}
+
 export function fitRasterDpi(dimensions:readonly (readonly [number,number])[],requestedDpi:number){
  const pixelsAt=(dpi:number)=>dimensions.reduce((pixels,[width,height])=>
   pixels+rasterPixels(width,height,dpi),0);

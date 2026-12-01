@@ -453,12 +453,11 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
    await refresh();
   }
  }
- async function createOrder(){
+ async function createOrder(selectOrder=true){
   const owner=data.attachments.find(a=>a.id===selected[0])!.customer_id;
   const id=await window.bloom.call('order',{customer:owner,files:[...selected,...extraPdfs],copies:layoutCopies,paper,colour:outputColour,price:subtotal,discount:adjustments.discount,charge:adjustments.charge,printSettings:normalizedSettings(options),skipAutoMessages});
   createdOrder.current=id;
-  await refresh();
-  state.set({job:id});
+  if(selectOrder){await refresh();state.set({job:id})}
   return id;
  }
  async function saveOrder(){
@@ -485,12 +484,13 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
   if(submitting.current||(operation==='print'?printBlocked||!photosToPrint.length&&!pdfsToPrint.length:exportBlocked))return;
   submitting.current=true;
   setBusy(true);
+  let created:string|undefined;
   try{
-   const id=active?.id??await createOrder();
-   if(active&&(addedPhotos||adjustmentsEdited||copiesEdited||productEdited)&&!await run('updatePhotoOrder',{
+   const id=active?.id??(created=await createOrder(false));
+   if(active&&(addedPhotos||adjustmentsEdited||copiesEdited||productEdited))await window.bloom.call('updatePhotoOrder',{
     id,files:[...selected,...extraPdfs],printSettings:normalizedSettings(options),total:orderTotal,
     reason:addedPhotos?'Added the selected customer photos':copiesEdited?'Updated photo copy counts':productEdited?'Updated photo print type':'Updated photo order charges'
-   },'Photo order updated'))return;
+   });
    if(operation==='print'){
     if(photosToPrint.length){
      if(!await run('print',{id,...photoOutput,fileSelection:photosToPrint,skipAutoMessages},'Photo print job submitted to '+printer+'. Check Print Queue for status.'))return;
@@ -502,7 +502,10 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
     const pdfOperation=isPdfPrinter(pdfOutput.printer)?'savePrintPdf':'print';
     await run(pdfOperation,{id,...pdfOutput,fileSelection:pdfsToPrint,...(pdfOperation==='print'&&{skipAutoMessages})},pdfOperation==='print'?'PDFs sent under the same order.':'Prepared PDF document layout saved');
    }
-  }catch(e){error(e)}finally{submitting.current=false;setBusy(false)}
+  }catch(e){error(e)}finally{
+   try{if(created){await refresh();state.set({job:created})}}catch(e){error(e)}
+   finally{submitting.current=false;setBusy(false)}
+  }
  }
  const photoPreview=plan&&selected.length?(<ImposedPreview id={selected[0]} photoIds={selected} lockPhotoAspect={lockAspect} onPhotoMove={!grid&&arrangement==='manual'?(move)=>{
  const side=plan.sides[move.sheet];

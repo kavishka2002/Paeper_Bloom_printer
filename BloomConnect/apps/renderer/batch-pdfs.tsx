@@ -1,22 +1,22 @@
+import {maxOrderFiles,maxPdfBatchFiles} from '../../packages/printing/limits';
 import {findDocumentProductRate,printProducts} from '../../packages/printing/print-products';
 import {SkipAutoMessages} from './print-settings';
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {useQueryClient} from '@tanstack/react-query';
 import {ArrowDown,ArrowUp,BookOpen,Printer} from 'lucide-react';
 import {calculateBulk,documentPricing,type CalculationInput} from '../../packages/printing/calculation';
-import {canPrintWithoutCapabilities,isFileOutputPrinter,isPdfPrinter,isVirtualPrinter,validateSubmissionPrinter} from '../../packages/printing/capabilities';
+import {isPdfPrinter,isVirtualPrinter} from '../../packages/printing/capabilities';
 import {planDocument,plannedOutput,type DocumentInfo} from '../../packages/printing/plan';
 import {maxRasterPixels,rasterPixels} from '../../packages/printing/raster-budget';
 import {batchPdfFileSchema,normalizedSettings,type BatchPdfFile} from '../../packages/printing/settings';
 import type {PricingRule} from '../../packages/shared/contracts';
 import {Button,Panel,PrinterPropertiesButton,money,useData} from './context';
-import {ImposedPreview,inspectDocument} from './pdf';
+import {ImposedPreview,inspectDocument,needsPixelAnalysis} from './pdf';
 import {useWorkspace} from './state';
 import {PageLayoutChoices} from './design';
-import {paperDimensions,paperNames} from '../../packages/printing/paper';
+import {paperNames} from '../../packages/printing/paper';
 import {BookletWizard,DuplexOptions,DuplexTest,PrintEstimate} from './print-settings';
 import {isManualDuplex} from '../../packages/printing/duplex';
-import type {PrinterCapabilities} from '../../packages/printing/windows';
 
 const defaults:BatchPdfFile={paper:'A4',copies:1,nup:1,colour:false,landscape:false,duplex:'auto',range:''};
 const settingsFor=(printer:string,file:BatchPdfFile)=>normalizedSettings({
@@ -65,7 +65,8 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
  const current=selected.includes(editing)?editing:selected[0];
  const currentFile=files.find(file=>file.id===current);
  const currentSettings=fileSettings[current]??defaults;
- const selectionKey=JSON.stringify(selected);
+ const [inspectedKey,setInspectedKey]=useState('');
+ const inspectionKey=JSON.stringify(selected.map(id=>[id,needsPixelAnalysis(fileSettings[id]??defaults)]));
  const savedOrder=data.jobs.find(job=>job.id===orderId);
  useEffect(()=>{void window.bloom.call('pricingRules',null).then(setRules).catch(error)},[]);
  useEffect(()=>{void queryClient.invalidateQueries({queryKey:['printers']})},[queryClient]);
@@ -74,11 +75,16 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   setLoadProblem('');
   void (async()=>{
    const documents:Record<string,DocumentInfo>={};
-   for(const id of JSON.parse(selectionKey) as string[])documents[id]=await inspectDocument(id);
-   if(live)setInfos(documents);
+   const entries=JSON.parse(inspectionKey) as [string,boolean][];
+   for(let index=0;live&&index<entries.length;index+=3){
+    const group=entries.slice(index,index+3);
+    const inspected=await Promise.all(group.map(([id,analyse])=>inspectDocument(id,analyse)));
+    for(const info of inspected)documents[info.id]=info;
+   }
+   if(live){setInfos(documents);setInspectedKey(inspectionKey)}
   })().catch(e=>{if(live){setInfos({});setLoadProblem(e instanceof Error?e.message:String(e))}});
   return()=>{live=false};
- },[selectionKey]);
+ },[inspectionKey]);
  const covered=new Set(submissions);
  const sendingFiles=new Set<string>(),unconfirmedFiles=new Set<string>();
  for(const entry of data.queue){
@@ -90,7 +96,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
  }
  const remaining=selected.filter(id=>!covered.has(id));
  const printerProblem=savedOrder?.status==='Cancelled'&&!pdfDestination?'Reopen the cancelled order before printing.':!printers.length?'Install or connect a printer in Windows, then click Refresh printers.':!printer?'Choose an available Windows printer.':'';
- const ready=rules!==undefined&&selected.length>0&&selected.every(id=>!!infos[id]);
+ const ready=rules!==undefined&&inspectedKey===inspectionKey&&selected.length>0&&selected.every(id=>!!infos[id]);
  let problem=loadProblem,quote:ReturnType<typeof calculateBulk>|undefined;
  let calculations:{id:string;settings:CalculationInput}[]=[];
  try{
@@ -145,27 +151,6 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   let sending='';
   try{
    const settings=Object.fromEntries(selected.map(id=>[id,fileSettings[id]??defaults]));
-   const printerChecks=new Map<string,Promise<PrinterCapabilities>>();
-   for(const id of action==='print'&&!exporting?remaining:[]){
-    sending=files.find(file=>file.id===id)?.name??id;
-    setNotice('Checking printer settings for '+sending+'…');
-    const input=settingsFor(printer,settings[id]);
-    const key=JSON.stringify([paperDimensions(input.paper,input.customPaper),input.landscape]);
-    let check=printerChecks.get(key);
-    if(!check){
-     check=window.bloom.call('printerCapabilities',{printer,settings:input,reuseRecent:true});
-     printerChecks.set(key,check);
-    }
-    const capabilities=await check.catch(error=>{
-     if(!canPrintWithoutCapabilities(input))throw error;
-    });
-    if(!capabilities)continue;
-    if(isPdfPrinter(printer,capabilities.driver)){
-     setPdfDrivers(previous=>[...previous,printer]);
-     throw new Error('This device saves PDF files. Choose a physical printer to print on paper, or use Save PDF.');
-    }
-    validateSubmissionPrinter(input,capabilities,virtualPrinter||isVirtualPrinter(capabilities.driver)||isFileOutputPrinter(capabilities.port??''));
-   }
    let id=orderId;
    if(!id){
     const base=settingsFor(printer,defaults);
@@ -183,14 +168,14 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
     const output=canGroup&&infos[file]?plannedOutput(planDocument(input,infos[file])):[];
     const pixels=output.reduce((sum,side)=>sum+rasterPixels(side.width,side.height,input.renderDpi),0);
     // Leave room for the Windows spooler to process the rendered canvases.
-    if(output.length&&key===lastKey&&sidesInGroup+output.length<=200&&pixelsInGroup+pixels<=maxRasterPixels/2){
+    if(output.length&&key===lastKey&&groups.at(-1)!.length<maxPdfBatchFiles&&sidesInGroup+output.length<=200&&pixelsInGroup+pixels<=maxRasterPixels/2){
      groups.at(-1)!.push(file);sidesInGroup+=output.length;pixelsInGroup+=pixels;
     }else{
      groups.push([file]);sidesInGroup=output.length;pixelsInGroup=pixels;lastKey=output.length?key:'';
     }
    }
    // For larger batches, submit the first PDF before preparing a group of PDFs.
-   if(groups.length>1&&groups[0].length>1)groups.unshift(groups[0].splice(0,1));
+   if(!exporting&&groups[0]?.length>1)groups.unshift(groups[0].splice(0,1));
    for(const group of groups){
     const [file]=group;
     sending=files.find(item=>item.id===file)?.name??file;
@@ -213,6 +198,9 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    setNotice(submitted+(exporting?' PDFs saved under order ':' PDFs sent to the print queue under order ')+id+'.');
   }catch(e){
    const reason=(e instanceof Error?e.message:String(e)).replace(/^Error invoking remote method 'bloom:call':\s*(?:Error:\s*)?/,'');
+   if(reason.startsWith('Use Save as PDF for the Microsoft Print to PDF device.')){
+    setPdfDrivers(previous=>previous.includes(printer)?previous:[...previous,printer]);
+   }
    setNotice((submitted?submitted+(exporting?' PDFs saved. ':' PDFs submitted. '):'')+(sending?sending+' — ':'')+reason);
   }finally{
    try{await refresh();setSubmissions([])}catch(e){error(e)}finally{submitting.current=false;setBusy(false)}
@@ -233,11 +221,11 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
     <option value="">Choose customer</option><option value="walk-in">Walk-in</option>{data.customers.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
    </select></label>
    {!orderId&&customer&&<label>Find PDFs<input type="search" value={fileSearch} onChange={e=>setFileSearch(e.target.value)} placeholder="Search by filename"/></label>}
-   {!orderId&&<div className="actions"><Button className="secondary" disabled={!customer||!files.length||files.length>40||busy} onClick={()=>{setSelected(files.map(file=>file.id));setEditing(files[0].id);setFileSearch('');setEditorOpen(false)}}>Select all PDFs</Button><Button className="quiet" disabled={busy||!selected.length} onClick={()=>{setSelected([]);setEditorOpen(false)}}>Clear selection</Button></div>}
-   {customer&&files.length>40&&!orderId&&<small>Select up to 40 PDFs for one bill.</small>}
+   {!orderId&&<div className="actions"><Button className="secondary" disabled={!customer||!files.length||files.length>maxOrderFiles||busy} onClick={()=>{setSelected(files.map(file=>file.id));setEditing(files[0].id);setFileSearch('');setEditorOpen(false)}}>Select all PDFs</Button><Button className="quiet" disabled={busy||!selected.length} onClick={()=>{setSelected([]);setEditorOpen(false)}}>Clear selection</Button></div>}
+   {customer&&files.length>maxOrderFiles&&!orderId&&<small>Select up to {maxOrderFiles} PDFs for one bill.</small>}
    <small role="status">{selected.length} selected. {orderId?'Choose a filename to preview it.':'Tick PDFs to add them. Untick to remove them.'}</small>
    <div className="studio-files">{customer&&visibleFiles.map(file=><div className="check batch-pdf-file" key={file.id}>
-    <input id={printerStatusId+file.id} type="checkbox" aria-label={'Include '+file.name} checked={selected.includes(file.id)} disabled={busy||!!orderId||selected.length>=40&&!selected.includes(file.id)} onChange={e=>toggle(file.id,e.target.checked)}/>
+    <input id={printerStatusId+file.id} type="checkbox" aria-label={'Include '+file.name} checked={selected.includes(file.id)} disabled={busy||!!orderId||selected.length>=maxOrderFiles&&!selected.includes(file.id)} onChange={e=>toggle(file.id,e.target.checked)}/>
     {selected.includes(file.id)?<Button className="quiet batch-pdf-file" aria-pressed={current===file.id} onClick={()=>{if(current!==file.id)setEditorOpen(false);setEditing(file.id)}}>{file.name}</Button>:<label htmlFor={printerStatusId+file.id}>{file.name}</label>}
     {!orderId&&selected.includes(file.id)&&selected.length>1&&<div className="batch-file-order">
      <Button className="quiet" disabled={busy||editorOpen||selected[0]===file.id} aria-label={'Move '+file.name+' earlier'} onClick={()=>moveFile(file.id,-1)}><ArrowUp size={13}/></Button>
@@ -272,7 +260,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
       const product=printProducts.find(item=>item.label===e.target.value);
       updateCurrent({documentMedia:product?.media,...(product&&{paper:product.paper,customPaper:undefined,colour:true,ink:'legacy' as const})});
      }}><option value="">Standard document</option>{printProducts.map(product=><option key={product.label}>{product.label}</option>)}</select></label>
-     <label>Paper size<select value={currentSettings.paper} onChange={e=>updateCurrent({paper:e.target.value as BatchPdfFile['paper']})}>{paperNames.filter(paper=>paper!=='Custom'||currentSettings.customPaper).map(paper=><option key={paper}>{paper}</option>)}</select></label>
+     <label>Paper size<select aria-label="Paper size" value={currentSettings.paper} onChange={e=>updateCurrent({paper:e.target.value as BatchPdfFile['paper']})}>{paperNames.filter(paper=>paper!=='Custom'||currentSettings.customPaper).map(paper=><option key={paper}>{paper}</option>)}</select></label>
      <label>Copies<input type="number" min={1} max={100} value={currentSettings.copies} onChange={e=>updateCurrent({copies:Math.min(100,Math.max(1,Math.trunc(e.target.valueAsNumber||1)))})}/></label>
      <label>Ink<select value={currentSettings.ink&&currentSettings.ink!=='legacy'?currentSettings.ink:currentSettings.colour?'colour':'mono'} onChange={e=>{const ink=e.target.value as BatchPdfFile['ink'];updateCurrent({ink,colour:ink==='colour'})}}>
       <option value="mono">Black &amp; white</option><option value="colour">Colour</option><option value="grayscale">Grayscale</option><option value="mixed">Mixed</option><option value="auto">Automatic</option>

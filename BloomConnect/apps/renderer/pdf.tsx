@@ -6,14 +6,14 @@ import {getDocument,GlobalWorkerOptions,PDFDataRangeTransport} from 'pdfjs-dist'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {planPhotos,planDocument,plannedOutput,placementGeometry,photoPlacementGeometry,analysePixels,type DocumentInfo,type PlannedSide,type DocumentPlan} from '../../packages/printing/plan';
 import {normalizedSettings,type PrintSettings} from '../../packages/printing/settings';
-import {fitRasterDpi} from '../../packages/printing/raster-budget';
+import {fitRasterDpi,printBatchEnd} from '../../packages/printing/raster-budget';
 import {orientedPaper} from '../../packages/printing/plan';
 import {duplexEdge,resolveDuplex} from '../../packages/printing/duplex';
 
 import type {FileReference,Input} from '../../packages/shared/contracts';
 GlobalWorkerOptions.workerSrc=worker;
 
-type PrintData={input:Input<'print'>;files:{id:string}[];testDuplex?:boolean};
+type PrintData={input:Input<'print'>;files:{id:string}[];testDuplex?:boolean;batchOffset?:number;driverCopies?:number};
 declare global{interface Window{printView:{load:()=>Promise<PrintData>;done:(error:string)=>void}}}
 export function openPdf(bytes:Uint8Array,password?:string){
   return pdf(bytes,{password});
@@ -42,7 +42,7 @@ function pdf(source:Uint8Array|FileReference,options?:{password?:string}){
     override abort(){abort.abort()}
   }();
   const task=getDocument({
-    ...(source instanceof Uint8Array?{data:source}:{range,rangeChunkSize:256*1024,disableStream:true,disableAutoFetch:true}),
+    ...(source instanceof Uint8Array?{data:source}:{range,rangeChunkSize:source.bytes>32*1024**2?1024**2:256*1024,disableStream:true,disableAutoFetch:true}),
     ...{...options,isEvalSupported:false},enableXfa:false,stopAtErrors:true,
     cMapUrl:new URL('cmaps/',assets).href,
     standardFontDataUrl:new URL('standard_fonts/',assets).href,
@@ -413,8 +413,14 @@ export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=
 export async function preparePrint(){
   let inspectedSource:Source|undefined;
   try{
-    const {input,files,testDuplex}=await window.printView.load();
+    const {input,files,testDuplex,batchOffset,driverCopies}=await window.printView.load();
     const options=normalizedSettings(input),root=document.getElementById('root')!;
+    Object.assign(window,{__prepareNextPrintBatch:preparePrint});
+    if(batchOffset){
+      for(const canvas of root.querySelectorAll('canvas')){canvas.width=0;canvas.height=0}
+      root.replaceChildren();
+      document.getElementById('print-page-style')?.remove();
+    }
     if(testDuplex){
       const [width,height]=orientedPaper(options);
       const landscape=width===height?options.landscape:width>height;
@@ -465,15 +471,41 @@ export async function preparePrint(){
       all.push({file,info,plan,sides:plannedOutput(plan)});
     }
     if(!all.length)throw new Error('No printable files.');
-    const dimensions=all.flatMap(item=>item.sides).map(side=>[side.width,side.height] as const);
+    const sideDimensions=()=>all.flatMap(item=>item.sides).map(side=>[side.width,side.height] as const);
+    let dimensions=sideDimensions();
     if(!dimensions.length)throw new Error('No sides to print.');
     const [width,height]=dimensions[0];if(dimensions.some(([w,h])=>w!==width||h!==height))throw new Error('Mixed paper orientation requires separate submissions.');
-    if(dimensions.length>200)throw new Error('A submission can contain at most 200 imposed sides including copies.');
+    let nextBatchOffset:number|undefined,softwareCopies=false;
+    if(batchOffset!==undefined){
+      const paired=options.duplex!=='simplex'&&options.sideSelection==='all';
+      if(driverCopies&&driverCopies>1&&printBatchEnd(dimensions,0,options.renderDpi,paired)<dimensions.length){
+        const item=all[0];
+        item.plan={...item.plan,settings:{...item.plan.settings,copies:driverCopies}};
+        item.sides=plannedOutput(item.plan);
+        dimensions=sideDimensions();
+        softwareCopies=true;
+      }
+      const regularEnd=printBatchEnd(dimensions,batchOffset,options.renderDpi,paired);
+      // Start the spooler quickly while later batches keep the normal raster budget.
+      const end=batchOffset===0&&regularEnd<dimensions.length
+        ?printBatchEnd(dimensions,0,options.renderDpi,paired,paired?2:1)
+        :regularEnd;
+      if(end<=batchOffset)throw new Error('No remaining sides in this print batch.');
+      if(end<dimensions.length)nextBatchOffset=end;
+      dimensions=dimensions.slice(batchOffset,end);
+      let start=0;
+      for(const item of all){
+        const count=item.sides.length;
+        item.sides=item.sides.slice(Math.max(0,batchOffset-start),Math.max(0,end-start));
+        start+=count;
+      }
+    }else if(dimensions.length>200)throw new Error('A submission can contain at most 200 imposed sides including copies.');
     const renderDpi=fitRasterDpi(dimensions,options.renderDpi);
-    const style=document.createElement('style');style.textContent=`@page{size:${width}mm ${height}mm;margin:0}html,body,#root{margin:0;background:white!important}.sheet{width:${width}mm;height:${height}mm;break-after:page;overflow:hidden}.sheet:last-child{break-after:auto}.sheet canvas{display:block;width:100%;height:100%}`;document.head.append(style);
+    const style=document.createElement('style');style.id='print-page-style';style.textContent=`@page{size:${width}mm ${height}mm;margin:0}html,body,#root{margin:0;background:white!important}.sheet{width:${width}mm;height:${height}mm;break-after:page;overflow:hidden}.sheet:last-child{break-after:auto}.sheet canvas{display:block;width:100%;height:100%}`;document.head.append(style);
     const faces:boolean[]=[];let hasColour=false;
     const sheets=document.createDocumentFragment();
     for(const item of all){
+      if(!item.sides.length)continue;
       const source=item.plan.settings.photoBatch||item.sides.some(side=>side.placements.some(p=>p.file))?undefined:
         item.file===documents[0]&&inspectedSource?inspectedSource:await openSource(item.file.id,true);
       if(source&&source===inspectedSource)inspectedSource=undefined;
@@ -501,7 +533,7 @@ export async function preparePrint(){
     const preparedSource=inspectedSource;
     inspectedSource=undefined;
     await preparedSource?.close();
-    Object.assign(window,{__printManifest:{widthMm:width,heightMm:height,faces,hasColour,sides:dimensions.length,renderDpi,requestedDpi:options.adaptiveRenderDpi?undefined:options.renderDpi}});
+    Object.assign(window,{__printManifest:{widthMm:width,heightMm:height,faces,hasColour,sides:dimensions.length,renderDpi,nextBatchOffset,softwareCopies,requestedDpi:options.adaptiveRenderDpi?undefined:options.renderDpi}});
     window.printView.done('');
   }catch(error){
     await inspectedSource?.close().catch(()=>{});

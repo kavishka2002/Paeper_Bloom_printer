@@ -1,3 +1,4 @@
+import {maxOrderFiles} from '../../packages/printing/limits';
 import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {FileText,Plus,Printer,ScanLine,ShoppingBag,Users,Wallet} from 'lucide-react';
 import {DetailDrawer,StatCard,Tabs} from './design';
@@ -52,13 +53,14 @@ export function InboxView(){
   }catch{for(const id of order.files)submittedPdfs.add(id)}
  }
  const incomingPdfs=customerFiles.filter(file=>file.status==='Ready'&&file.mime==='application/pdf'&&file.message_id&&incomingIds.has(file.message_id)&&!submittedPdfs.has(file.id));
- const incomingBatch=incomingPdfs.slice(0,40).reverse();
+ const incomingBatch=incomingPdfs.slice(0,maxOrderFiles).reverse();
  function toggleFile(id:string,checked:boolean){
   setSelectedFiles(items=>checked?(items.includes(id)?items:[...items,id]):items.filter(item=>item!==id));
  }
  function openPrintFiles(files:Attachment[],batch=false){
   if(!active||!files.length)return;
-  if(files.length>40){error(new Error('Select up to 40 files for one order.'));return}
+  const limit=files[0].mime==='application/pdf'?maxOrderFiles:40;
+  if(files.length>limit){error(new Error('Select up to '+limit+' files for one order.'));return}
   const ids=files.map(file=>file.id);
   setDetailsCustomer('');
   if(files[0].mime==='application/pdf')state.set({pdfPrintAttachment:ids[0],pdfBatchDraft:batch||ids.length>1?ids:[]});
@@ -160,11 +162,11 @@ export function InboxView(){
  </div></>}
  </div>)}<small>{stamp(m.created)} · {m.status}</small></div>})}</div>
  {(selectedPdfs.length>0||selectedPhotos.length>0||incomingBatch.length>1)&&<div className="actions chat-pdf-toolbar">
-  {selectedPdfs.length>0&&<Button disabled={selectedPdfs.length>40} onClick={()=>openPrintFiles(selectedPdfs,true)}>Review selected PDFs ({selectedPdfs.length})</Button>}
-  {!selectedPdfs.length&&incomingBatch.length>1&&<Button onClick={()=>openPrintFiles(incomingBatch,true)}><Printer size={15}/> {incomingPdfs.length>40?'Review latest 40 PDFs':'Review received PDFs ('+incomingBatch.length+')'}</Button>}
+  {selectedPdfs.length>0&&<Button disabled={selectedPdfs.length>maxOrderFiles} onClick={()=>openPrintFiles(selectedPdfs,true)}>Review selected PDFs ({selectedPdfs.length})</Button>}
+  {!selectedPdfs.length&&incomingBatch.length>1&&<Button onClick={()=>openPrintFiles(incomingBatch,true)}><Printer size={15}/> {incomingPdfs.length>maxOrderFiles?'Review latest '+maxOrderFiles+' PDFs':'Review received PDFs ('+incomingBatch.length+')'}</Button>}
   {selectedPhotos.length>0&&<Button disabled={selectedPhotos.length>40} onClick={()=>openPrintFiles(selectedPhotos)}>Review selected photos ({selectedPhotos.length})</Button>}
   {picked.length>0&&<Button className="quiet" onClick={()=>setSelectedFiles([])}>Clear selection</Button>}
-  {(selectedPdfs.length>40||selectedPhotos.length>40)&&<small role="status">Choose up to 40 files per order.</small>}
+  {(selectedPdfs.length>maxOrderFiles||selectedPhotos.length>40)&&<small role="status">Choose up to {maxOrderFiles} PDFs or 40 photos per order.</small>}
  </div>}
  <form className="composer" onSubmit={async e=>{e.preventDefault();if(sending||!draft.trim())return;setSending(true);try{if(await run('reply',{id:active.id,text:draft},'Reply submitted to WhatsApp')&&useWorkspace.getState().customer===active.id)setDraft('')}finally{setSending(false)}}}><input aria-label="Reply" placeholder="Write a reply" value={draft} maxLength={4096} onChange={e=>setDraft(e.target.value)}/><Button type="submit" disabled={sending||!draft.trim()||!['API reachable','Connected'].includes(data.connection.status)}>Send</Button></form></>:<Empty title="Select a conversation"/>}</section></div>
  {active&&detailsCustomer===active.id&&<DetailDrawer title="Customer details" onClose={()=>setDetailsCustomer('')}><div className="stack chat-customer-details"><strong>{active.name}</strong><p>{active.phone||'Phone unavailable'}</p>{active.tag&&<Badge>{active.tag}</Badge>}<p>{money(data.jobs.filter(j=>j.customer_id===active.id&&j.status!=='Cancelled').reduce((n,j)=>n+j.total-j.paid,0))} outstanding</p><Button className="secondary" onClick={()=>state.set({view:'Customers',customer:active.id})}>View customer</Button><Button onClick={()=>state.set({view:'Print Studio',job:'',customer:active.id,photoStudio:true})}>Print customer photos</Button><h3>Chat documents</h3>{webConnected&&<Button className="secondary" disabled={!!syncingChat} onClick={()=>void loadChatDocuments(active.id)}>{syncingChat===active.id?"Loading documents…":"Load chat documents"}</Button>}{chatSync?.id===active.id&&<p className="subtle" role="status">{chatSync.text}</p>}{picked.length>0&&<div className="actions">
@@ -272,7 +274,8 @@ export function Documents(){
  const selectAll=()=>{
   const ready=files.filter(item=>item.status==='Ready');
   if(ready.some(item=>item.customer_id!==ready[0]?.customer_id)){error(new Error('Filter the library to one customer before selecting all files.'));return}
-  if(ready.length>40){error(new Error('Select at most 40 files in one order.'));return}
+  const limit=ready.every(item=>item.mime==='application/pdf')?maxOrderFiles:40;
+  if(ready.length>limit){error(new Error('Select at most '+limit+' files in one order.'));return}
   setSelected(ready.map(item=>item.id));
  };
  async function create(ids:string[]){
@@ -285,6 +288,12 @@ export function Documents(){
       if(ids.length>40)throw new Error('Select at most 40 photos in one order.');
       setSelected([]);
       state.set({view:'Print Studio',job:'',customer:entries[0]!.customer_id??'walk-in',photoStudio:true,photoDraft:ids});
+      return;
+    }
+    if(entries.every(item=>item!.mime==='application/pdf')){
+      if(ids.length>maxOrderFiles)throw new Error('Select up to '+maxOrderFiles+' PDFs in one order.');
+      setSelected([]);
+      state.set({pdfPrintAttachment:ids[0],pdfBatchDraft:ids});
       return;
     }
     const calculations=[];

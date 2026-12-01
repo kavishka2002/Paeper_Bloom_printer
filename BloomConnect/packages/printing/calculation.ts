@@ -1,3 +1,4 @@
+import {maxOrderFiles} from './limits';
 import {duplexModes} from './duplex';
 import {z} from 'zod';
 import {paperSizes,paperNames,type Paper} from './paper';
@@ -159,7 +160,7 @@ export type PrintCalculation=ReturnType<typeof calculatePrint>;
 
 /** Each file starts on a fresh sheet. No implicit PDF merging or cross-customer batching. */
 export function calculateBulk(items:{id:string;customer:string|null;settings:CalculationInput}[]){
-  if(!items.length||items.length>40)throw new Error('Select between 1 and 40 files.');
+  if(!items.length||items.length>maxOrderFiles)throw new Error('Select between 1 and '+maxOrderFiles+' files.');
   if(new Set(items.map(item=>item.id)).size!==items.length)throw new Error('Select each file once.');
   if(items.some(item=>item.customer!==items[0].customer))throw new Error('Never combine files from different customers.');
   const files=items.map(item=>({id:item.id,calculation:calculatePrint(item.settings)}));

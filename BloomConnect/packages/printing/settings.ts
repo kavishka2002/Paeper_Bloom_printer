@@ -1,3 +1,4 @@
+import {maxOrderFiles} from './limits';
 import {duplexModes} from './duplex';
 import {z} from 'zod';
 import {paperNames,paperDimensions} from './paper';
@@ -35,7 +36,7 @@ const basePrintSettingsSchema=z.object({
   fileCopies:z.record(z.string(),z.number().int().min(1).max(100)).default({}),
   printable:z.object({left:mm,right:mm,top:mm,bottom:mm}).optional(),
   poster:z.object({enabled:z.boolean().default(false),scale:z.number().min(10).max(1000).default(100),overlapMm:z.number().min(0).max(40).default(5),marks:z.boolean().default(true),labels:z.boolean().default(true)}).optional(),
-  fileSelection:z.array(z.string().min(1).max(256)).min(1).max(40).optional(),
+  fileSelection:z.array(z.string().min(1).max(256)).min(1).max(maxOrderFiles).optional(),
   pdfSettings:z.object({copies:z.number().int().min(1).max(100),nup:z.number().int().min(1).max(64),duplex:z.enum(['simplex','longEdge','shortEdge']),colour:z.boolean(),printer:z.string().max(512).optional()}).optional(),
   photoAdjustments:z.object({charge:z.number().int().min(0).max(100000000),discount:z.number().int().min(0).max(100000000)}).optional(),
   documentMedia:z.enum(['Laser colour','Photo paper','Photo board']).optional(),

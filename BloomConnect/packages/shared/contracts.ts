@@ -1,3 +1,4 @@
+import {maxOrderFiles} from '../printing/limits';
 import {calculationSchema,paperDocumentRatesSchema,type PrintCalculation,type CalculationInput} from '../printing/calculation';
 import { z } from 'zod';
 import {manualFeedProfileSchema,printSettingsSchema,type ManualFeedProfile} from '../printing/settings';
@@ -42,7 +43,7 @@ export const schemas = {
   import:z.object({customer:id.nullable()}), preview:z.object({id,page:z.number().int().min(1).max(10000).optional(),compatibleImage:z.boolean().optional(),imageMaxSide:z.number().int().min(64).max(1800).optional()}),
   fileReference:z.object({id}), cancelMedia:z.object({id}), retryMedia:z.object({id}), read:z.object({id}),
   createPhotoCrops:z.object({id,crops:z.array(photoCrop).min(1).max(39)}),
-  order:z.object({customer:id.nullable(),skipAutoMessages:z.boolean().optional(),files:z.array(id).min(1).max(40),copies:z.number().int().min(1).max(100),paper:z.enum(paperNames),colour:z.boolean(),price:cents,discount:cents,charge:cents,calculations:z.array(z.object({id,settings:calculationSchema})).min(1).max(40).optional(),printSettings:printSettingsSchema.optional()}),
+  order:z.object({customer:id.nullable(),skipAutoMessages:z.boolean().optional(),files:z.array(id).min(1).max(maxOrderFiles),copies:z.number().int().min(1).max(100),paper:z.enum(paperNames),colour:z.boolean(),price:cents,discount:cents,charge:cents,calculations:z.array(z.object({id,settings:calculationSchema})).min(1).max(maxOrderFiles).optional(),printSettings:printSettingsSchema.optional()}),
   updatePhotoOrder:z.object({id,files:z.array(id).min(1).max(40),printSettings:printSettingsSchema,total:cents,reason:z.string().trim().min(3).max(500)}),
   quote:z.object({id,total:cents,reason:z.string().trim().min(3).max(500)}),
   confirmPrice:z.object({id,total:cents}),

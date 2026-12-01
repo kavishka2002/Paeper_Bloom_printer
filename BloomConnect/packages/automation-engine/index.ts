@@ -1,3 +1,5 @@
+import {maxLocalPdfBytes} from '../printing/limits';
+import {createReadStream} from 'node:fs';
 import {storeDownload,identifyLargeMedia,storedMediaName,removePartialDownloads} from './media-storage';
 import {effectivePhotoPricing,findPhotoPricing,isNamedPrintProduct,quotePhotos} from '../printing/photo-pricing';
 import {convertOfficeDocument,officeDocument,officeExtensions} from '../printing/office';
@@ -23,6 +25,7 @@ import {billMessage} from '../shared/bill-message';
 
 const root=process.argv[2];
 const mediaDir=join(root,'documents');
+const desktop=process.argv[3];
 const mediaRecovery=removePartialDownloads(mediaDir);
 const store=openDatabase(join(root,'bloomconnect.sqlite'));
 const {db}=store;
@@ -250,6 +253,25 @@ async function saveMedia(id:string,bytes:Buffer){
   finally{await unlink(temp).catch(()=>{})}
   run("UPDATE attachments SET mime=?,status=?,bytes=?,hash=?,path=? WHERE id=?",mime,needsConversion?'Needs conversion':'Ready',bytes.length,hash,path,id);
 }
+let archiveQueue=Promise.resolve();
+function archiveCustomerPdf(customer:string|null,name:string,path:string,hash:string){
+  if(!desktop||!customer)return;
+  const phone=row<{phone:string}>('SELECT phone FROM customers WHERE id=?',customer)?.phone.replace(/^\+/,'');
+  if(!phone||!/^\d{7,16}$/.test(phone))return;
+  const directory=join(desktop,'BloomConnect PDFs',phone);
+  const title=basename(name).replace(/\.pdf$/i,'').replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/,'').slice(0,100)||'Document';
+  const destination=join(directory,title+' - '+hash.slice(0,12)+'.pdf');
+  archiveQueue=archiveQueue.then(async()=>{
+    await mkdir(directory,{recursive:true});
+    if(await stat(destination).then(file=>file.isFile(),()=>false))return;
+    const temp=join(directory,'.'+randomUUID()+'.tmp');
+    try{await copyFile(join(mediaDir,path),temp);await rename(temp,destination)}
+    finally{await unlink(temp).catch(()=>{})}
+  }).catch(error=>{
+    store.audit('Customer PDF archive issue',name+' - '+(error instanceof Error?error.message:String(error)));
+    changed();
+  });
+}
 function mediaError(error:unknown){
   const code=(error as NodeJS.ErrnoException)?.code;
   if(code==='ENOSPC')return 'The documents drive is full. Free disk space and retry.';
@@ -310,6 +332,7 @@ async function downloadMedia(id:string,signal:AbortSignal){
     downloadStatus.delete(id);
     const retries=store.setting<Record<string,{attempt:number;due:number}>>('mediaRetries')??{};delete retries[id];store.save('mediaRetries',retries);
     const message=a.message_id?row<Message>('SELECT * FROM messages WHERE id=?',a.message_id):undefined;
+    if(saved.mime==='application/pdf'&&message?.direction!=='outgoing')archiveCustomerPdf(a.customer_id,a.name,saved.path,saved.hash);
     if(message?.status==='history'||message?.direction==='outgoing')return;
     const fresh=row<Attachment>('SELECT * FROM attachments WHERE id=?',id)!;
     await automation({id,kind:'files-received',customer:a.customer_id,file:id});
@@ -1051,12 +1074,31 @@ function readyFile(id:string){const a=row<Attachment&{path:string}>("SELECT * FR
 const internal:Record<string,(input:never)=>unknown>={
   webhookAddress(){if(process.env.BLOOMCONNECT_TEST_WEBHOOK!=='1')throw new Error('Unavailable.');return server.address()},
   async restoreConnection(input:Input<'connect'>){if(store.setting('whatsappProvider')==='web'||web||webTransition)return;adapter=new CloudAdapter(schemas.connect.parse(input));connection={status:'Checking',phone:'',webhook:false};void probe()},
-  async importLocal({paths,customer}:{paths:string[];customer:string|null}){let count=0;for(const path of paths){
-    if((await stat(path)).size>32*1024*1024)throw new Error('The file exceeds 32 MB.');const bytes=await readFile(path);const hash=createHash('sha256').update(bytes).digest('hex');
-    if(row('SELECT id FROM attachments WHERE customer_id IS ? AND hash=?',customer,hash))continue;
-    const id=randomUUID();run("INSERT INTO attachments (id,customer_id,name,status,created) VALUES (?,?,?,'Pending',?)",id,customer,basename(path).slice(0,180),now());
-    try{await saveMedia(id,bytes);count++}catch(error){run("UPDATE attachments SET status='Failed' WHERE id=?",id);throw error}
-  }return count},
+  async importLocal({paths,customer}:{paths:string[];customer:string|null}){
+    let count=0;
+    await mediaRecovery;
+    for(const path of paths){
+      const {size}=await stat(path);
+      if(size>maxLocalPdfBytes)throw new Error('PDF files can be up to 400 MB.');
+      const name=basename(path).slice(0,180);
+      const saved=await storeDownload(mediaDir,{stream:createReadStream(path),size},new AbortController().signal,()=>{},async(staged,bytes)=>{
+        if(bytes>maxLocalPdfBytes)throw new Error('PDF files can be up to 400 MB.');
+        if(bytes<=32*1024**2)return identify(await readFile(staged),name);
+        const type=await identifyLargeMedia(staged);
+        if(type.mime!=='application/pdf')throw new Error('Only PDF files can exceed 32 MB.');
+        return type;
+      });
+      const inserted=store.atomic(()=>{
+        if(row('SELECT id FROM attachments WHERE customer_id IS ? AND hash=? AND path IS NOT NULL',customer,saved.hash))return false;
+        run('INSERT INTO attachments (id,customer_id,name,status,created,mime,bytes,hash,path) VALUES (?,?,?,?,?,?,?,?,?)',
+          randomUUID(),customer,name,saved.needsConversion?'Needs conversion':'Ready',now(),saved.mime,saved.bytes,saved.hash,saved.path);
+        return true;
+      });
+      if(saved.mime==='application/pdf')archiveCustomerPdf(customer,name,saved.path,saved.hash);
+      if(inserted){count++;changed()}
+    }
+    return count;
+  },
   startMedia({id}:Input<'retryMedia'>){
     const input=schemas.retryMedia.parse({id});
     void receiveMedia(input.id).catch(()=>{});
@@ -1162,7 +1204,7 @@ function shutdown(){
   },45_000);
   void (async()=>{
     try{
-      await connectionToStop?.stop();
+      await Promise.all([connectionToStop?.stop(),archiveQueue]);
       clearTimeout(shutdownTimeout);
       process.exit(0);
     }catch(error){

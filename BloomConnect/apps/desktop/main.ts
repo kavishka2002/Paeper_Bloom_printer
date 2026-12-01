@@ -1,3 +1,4 @@
+import {maxOrderFiles} from '../../packages/printing/limits';
 import {issueReference,serveReference} from './document-protocol';
 import {mkdirSync} from 'node:fs';
 import {queryCapabilities,openPrinterDialog,windowsBridge} from '../../packages/printing/windows';
@@ -54,7 +55,7 @@ function engine<T=unknown>(operation:string,input:unknown):Promise<T>{
 }
 function startEngine(){
   if(stopping||child||performance.now()<engineRetryAfter||!licensing.status().allowed)return;
-  const processChild=fork(join(__dirname,'engine.cjs'),[root],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},serialization:'advanced',stdio:['ignore','ignore','ignore','ipc']});child=processChild;
+  const processChild=fork(join(__dirname,'engine.cjs'),[root,process.env.BLOOMCONNECT_SMOKE_DIR?join(root,'Desktop'):app.getPath('desktop')],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},serialization:'advanced',stdio:['ignore','ignore','ignore','ipc']});child=processChild;
   processChild.on('message',(msg:{id:number;type?:string;error?:string;result?:unknown})=>{
     if(msg.type==='changed'){if(main&&!main.isDestroyed())main.webContents.send('bloom:changed');return}
     const pending=awaiting.get(msg.id);if(!pending)return;
@@ -193,9 +194,12 @@ function startPrintWindow(){
         onClosed=()=>reject(new Error('Print view closed.'));
         win.once('closed',onClosed);
       });
+      const continuing=view.data!==undefined;
       view.data=data;
       allowData();
-      try{await Promise.all([loaded,rendered])}finally{clearTimeout(timer);win.removeListener('closed',onClosed)}
+      try{
+        await Promise.all([continuing?win.webContents.executeJavaScript('window.__prepareNextPrintBatch()'):loaded,rendered]);
+      }finally{clearTimeout(timer);win.removeListener('closed',onClosed)}
     },
     close(){
       printViews.delete(viewId);
@@ -263,68 +267,75 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
   let attempted=false;
   let cancelled=false;
   let verifiedFeed:ManualFeedProfile|undefined;
-  async function submitPass(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse=false,rotate=false){
+  const canBatch=!test&&!virtual&&!manual&&!verified.photoBatch&&!Object.keys(verified.photoItems).length;
+  async function submitBatch(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse:boolean,rotate:boolean,batchOffset?:number){
     const renderInput=spoolCopies>1?{...pass,copies:1,fileCopies:{}}:pass;
     const {win}=printWindow;
-    try{
-      await printWindow.prepare({input:renderInput,files,testDuplex:test});
-      if(reverse||rotate)await win.webContents.executeJavaScript(`{
-        const sheets=[...document.querySelectorAll('.sheet')];
-        if(${reverse})sheets[0].parentElement.append(...sheets.reverse());
-        if(${rotate})for(const sheet of sheets)sheet.querySelector('canvas').style.transform='rotate(180deg)';
-      }`);
-      const [width,height]=paperDimensions(input.paper,input.customPaper);
-      const pageSize={width:Math.round(width*1000),height:Math.round(height*1000)};
-      const manifest=await win.webContents.executeJavaScript('window.__printManifest') as PrintManifest;
-      if(!await confirmPrintResolution(manifest)){
-        cancelled=true;
-        throw new Error('Print cancelled. Select a smaller page range to keep the chosen resolution.');
-      }
-      const landscape=manifest.widthMm===manifest.heightMm?input.landscape:manifest.widthMm>manifest.heightMm;
-      sheetLandscape=landscape;
-      edge=duplexEdge(pass.duplex,sheetLandscape);
-      const colour=manifest.hasColour;
-      if(colour&&capabilities&&!capabilities.colour)throw new Error('The selected printer does not advertise colour printing.');
-      const duplexMode=driverDuplex(outputMode,sheetLandscape);
-      if(native){
-        const folder=await mkdtemp(join(tmpdir(),'bloom-native-print-'));
+    await printWindow.prepare({input:renderInput,files,testDuplex:test,batchOffset,driverCopies:spoolCopies});
+    if(reverse||rotate)await win.webContents.executeJavaScript(`{
+      const sheets=[...document.querySelectorAll('.sheet')];
+      if(${reverse})sheets[0].parentElement.append(...sheets.reverse());
+      if(${rotate})for(const sheet of sheets)sheet.querySelector('canvas').style.transform='rotate(180deg)';
+    }`);
+    const [width,height]=paperDimensions(input.paper,input.customPaper);
+    const pageSize={width:Math.round(width*1000),height:Math.round(height*1000)};
+    const manifest=await win.webContents.executeJavaScript('window.__printManifest') as PrintManifest;
+    if(!await confirmPrintResolution(manifest)){
+      cancelled=true;
+      throw new Error('Print cancelled. Select a smaller page range to keep the chosen resolution.');
+    }
+    const landscape=manifest.widthMm===manifest.heightMm?input.landscape:manifest.widthMm>manifest.heightMm;
+    sheetLandscape=landscape;
+    edge=duplexEdge(pass.duplex,sheetLandscape);
+    const colour=manifest.hasColour;
+    if(colour&&capabilities&&!capabilities.colour)throw new Error('The selected printer does not advertise colour printing.');
+    const duplexMode=driverDuplex(outputMode,sheetLandscape);
+    const runs=manifest.softwareCopies?[1]:copyRuns;
+    if(native){
+      const folder=await mkdtemp(join(tmpdir(),'bloom-native-print-'));
+      try{
+        const pages:string[]=[];
+        for(let index=0;index<manifest.sides;index++){
+          const png=await win.webContents.executeJavaScript(`(() => {
+            const source=document.querySelectorAll('.sheet canvas')[${index}];
+            if(!${rotate})return source.toDataURL('image/png');
+            const output=document.createElement('canvas');output.width=source.width;output.height=source.height;
+            const ctx=output.getContext('2d');ctx.translate(output.width,output.height);ctx.rotate(Math.PI);ctx.drawImage(source,0,0);
+            return output.toDataURL('image/png');
+          })()`) as string;
+          const path=join(folder,index+'.png');
+          await writeFile(path,Buffer.from(png.slice('data:image/png;base64,'.length),'base64'));
+          pages.push(path);
+        }
+        for(const copies of runs){
+          requireLicense();
+          attempted=true;
+          const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages,copies,bookletSheet:verified.booklet?{widthMm:manifest.widthMm,heightMm:manifest.heightMm}:undefined});
+          if(!result?.submitted||result.pages!==pages.length)throw new Error('Windows did not confirm all prepared sides.');
+        }
+      }finally{await rm(folder,{recursive:true,force:true})}
+      return manifest.nextBatchOffset;
+    }
+    for(const copies of runs){
+      requireLicense();
+      await new Promise<void>((resolve,reject)=>{
+        const timer=fileOutput?undefined:setTimeout(()=>reject(new Error('Windows did not confirm submission in time. Check the Windows print queue and printer output before retrying.')),60_000);
         try{
-          const pages:string[]=[];
-          for(let index=0;index<manifest.sides;index++){
-            const png=await win.webContents.executeJavaScript(`(() => {
-              const source=document.querySelectorAll('.sheet canvas')[${index}];
-              if(!${rotate})return source.toDataURL('image/png');
-              const output=document.createElement('canvas');output.width=source.width;output.height=source.height;
-              const ctx=output.getContext('2d');ctx.translate(output.width,output.height);ctx.rotate(Math.PI);ctx.drawImage(source,0,0);
-              return output.toDataURL('image/png');
-            })()`) as string;
-            const path=join(folder,index+'.png');
-            await writeFile(path,Buffer.from(png.slice('data:image/png;base64,'.length),'base64'));
-            pages.push(path);
-          }
-          for(const copies of copyRuns){
-            requireLicense();
-            attempted=true;
-            const result=await windowsBridge(join(__dirname,'windows.ps1'),'submit',{printer:input.printer,widthMm:width,heightMm:height,landscape,colour,duplex:duplexMode,tray:verified.tray,dpi:verified.driverDpi,title:input.id,pages,copies,bookletSheet:verified.booklet?{widthMm:manifest.widthMm,heightMm:manifest.heightMm}:undefined});
-            if(!result?.submitted||result.pages!==pages.length)throw new Error('Windows did not confirm all prepared sides.');
-          }
-        }finally{await rm(folder,{recursive:true,force:true})}
-        return;
-      }
-      for(const copies of copyRuns){
-        requireLicense();
-        await new Promise<void>((resolve,reject)=>{
-          const timer=fileOutput?undefined:setTimeout(()=>reject(new Error('Windows did not confirm submission in time. Check the Windows print queue and printer output before retrying.')),60_000);
-          try{
-            attempted=true;
-            win.webContents.print({silent:!fileOutput,deviceName:input.printer,landscape,color:colour,copies,collate:copies>1,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>{
-              clearTimeout(timer);
-              if(success)resolve();
-              else reject(new Error(reason||'Windows did not confirm submission.'));
-            });
-          }catch(error){clearTimeout(timer);reject(error)}
-        });
-      }
+          attempted=true;
+          win.webContents.print({silent:!fileOutput,deviceName:input.printer,landscape,color:colour,copies,collate:copies>1,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>{
+            clearTimeout(timer);
+            if(success)resolve();
+            else reject(new Error(reason||'Windows did not confirm submission.'));
+          });
+        }catch(error){clearTimeout(timer);reject(error)}
+      });
+    }
+    return manifest.nextBatchOffset;
+  }
+  async function submitPass(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse=false,rotate=false){
+    try{
+      let offset=await submitBatch(printWindow,pass,reverse,rotate,canBatch?0:undefined);
+      while(offset!==undefined)offset=await submitBatch(printWindow,pass,reverse,rotate,offset);
     }finally{printWindow.close()}
   }
   try{
@@ -365,7 +376,7 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
   }
   return {entry};
 }
-type PrintManifest={widthMm:number;heightMm:number;hasColour:boolean;sides:number;renderDpi?:number;requestedDpi?:number};
+type PrintManifest={widthMm:number;heightMm:number;hasColour:boolean;sides:number;renderDpi?:number;requestedDpi?:number;nextBatchOffset?:number;softwareCopies?:boolean};
 async function confirmPrintResolution(manifest:PrintManifest){
   const {renderDpi,requestedDpi}=manifest;
   if(renderDpi===undefined||requestedDpi===undefined||renderDpi>=requestedDpi)return true;
@@ -461,7 +472,7 @@ else void app.whenReady().then(async()=>{
   });
   const startup=startWorkspaceWindow(main,!process.env.BLOOMCONNECT_SMOKE_DIR,process.env.BLOOMCONNECT_SMOKE_STARTUP==='1');
   ipcMain.handle('bloom:startup-ready',event=>{if(trusted(event))void startup?.finish('ready')});
-  ipcMain.handle('bloom:drop-files',async(event,paths:unknown,customer:unknown)=>{if(!trusted(event))throw new Error('Untrusted import request.');const owner=schemas.import.parse({customer});if(!Array.isArray(paths)||!paths.length||paths.length>40||paths.some(path=>typeof path!=='string'||path.length>4096||!isAbsolute(path)))throw new Error('Drop between 1 and 40 local files.');return engine('importLocal',{paths,customer:owner.customer})});
+  ipcMain.handle('bloom:drop-files',async(event,paths:unknown,customer:unknown)=>{if(!trusted(event))throw new Error('Untrusted import request.');const owner=schemas.import.parse({customer});if(!Array.isArray(paths)||!paths.length||paths.length>maxOrderFiles||paths.some(path=>typeof path!=='string'||path.length>4096||!isAbsolute(path)))throw new Error('Drop between 1 and '+maxOrderFiles+' local files.');return engine('importLocal',{paths,customer:owner.customer})});
   ipcMain.handle('bloom:print-data',async event=>{
     const view=printViews.get(event.sender.id);
     await view?.waitForData;
@@ -805,6 +816,76 @@ else void app.whenReady().then(async()=>{
           const printers=await main.webContents.getPrintersAsync();
           await writeFile(join(root,'advanced-print-smoke.json'),JSON.stringify({logicalPages:Number(result.selectedPages),physicalSheets:Number(result.sheets),imposedSides:output.sides/2,preparedCopies:2,renderDpi:output.dpi,previewMatchesPreparedSide:true,threeUpHandoutVerified:true,bookletWizardVerified:true,availablePrinters:printers.map(printer=>printer.name),physicalPrintingExecuted:false}));
         }finally{printWindow.close()}
+      }
+
+      if(process.env.BLOOMCONNECT_SMOKE_LARGE_PRINT==='1'){
+        const phone='94770000123';
+        await engine('customer',{name:'Large print test',phone,notes:'',tag:''});
+        const customer=(await engine<{customers:{id:string;phone:string}[]}>('snapshot',null)).customers.find(item=>item.phone===phone)!.id;
+        const pdf=await readFile(sample);
+        const path=join(root,'large-file.pdf');
+        const bytes=400*1024**2;
+        const objects=[
+          '<< /Type /Catalog /Pages 2 0 R >>',
+          '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+          '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 4 0 R >>',
+          '<< /Length 16 >>\nstream\n0 0 20 20 re f \nendstream'
+        ];
+        let header='%PDF-1.4\n';
+        const offsets=objects.map((object,index)=>{
+          const offset=header.length;
+          header+=(index+1)+' 0 obj\n'+object+'\nendobj\n';
+          return offset;
+        });
+        offsets.push(header.length);
+        const streamHeader='5 0 obj\n<< /Length ';
+        const streamFooter='\nendstream\nendobj\n';
+        const trailer=(xref:number)=>'xref\n0 6\n0000000000 65535 f \n'+offsets.map(offset=>String(offset).padStart(10,'0')+' 00000 n \n').join('')+
+          'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+String(xref).padStart(10,'0')+'\n%%EOF\n';
+        const xref=bytes-trailer(0).length;
+        const streamPrefix=header+streamHeader;
+        const streamSuffix=' >>\nstream\n';
+        const streamLength=xref-streamFooter.length-streamPrefix.length-10-streamSuffix.length;
+        const large=await open(path,'w');
+        try{
+          await large.write(streamPrefix+String(streamLength).padStart(10,'0')+streamSuffix);
+          await large.write(streamFooter+trailer(xref),xref-streamFooter.length);
+        }finally{await large.close()}
+        const paths=[path];
+        for(let index=1;index<maxOrderFiles;index++){
+          const file=join(root,'small-'+index+'.pdf');
+          await writeFile(file,Buffer.concat([pdf,Buffer.from('\n% fixture '+index+'\n')]));
+          paths.push(file);
+        }
+        if(await engine<number>('importLocal',{paths,customer})!==maxOrderFiles)throw new Error('Could not import all 100 PDFs.');
+        const files=(await engine<{attachments:{id:string;name:string;customer_id:string;bytes:number}[]}>('snapshot',null)).attachments.filter(file=>file.customer_id===customer);
+        const big=files.find(file=>file.name==='large-file.pdf');
+        if(!big||big.bytes!==bytes)throw new Error('The 400 MB PDF did not retain its original size.');
+        const id=await engine<string>('order',{customer,files:files.map(file=>file.id),copies:100,paper:'A4',colour:false,price:0,discount:0,charge:0});
+        const options=normalizedSettings({printer:'',paper:'A4',copies:100,colour:false,landscape:false,duplex:'longEdge',
+          range:'',rotation:0,fit:'contain',layout:'single',renderDpi:300});
+        const printWindow=startPrintWindow();
+        try{
+          const data={input:{id,...options},files:[big],batchOffset:0};
+          await printWindow.prepare(data);
+          const first=await printWindow.win.webContents.executeJavaScript('window.__printManifest') as PrintManifest;
+          if(first.nextBatchOffset!==2||first.sides!==2||first.renderDpi!==300)throw new Error('The first batch must send one complete duplex sheet at 300 DPI.');
+          await printWindow.prepare({...data,batchOffset:first.nextBatchOffset});
+          const next=await printWindow.win.webContents.executeJavaScript('window.__printManifest') as PrintManifest;
+          if(!next.nextBatchOffset||next.nextBatchOffset<=first.nextBatchOffset||next.sides%2)throw new Error('The second batch did not continue.');
+        }finally{printWindow.close()}
+        const {readdir,stat}=await import('node:fs/promises');
+        const folder=join(root,'Desktop','BloomConnect PDFs',phone);
+        let exported:string[]=[];
+        for(let attempt=0;attempt<200;attempt++){
+          exported=(await readdir(folder).catch(()=>[])).filter(name=>name.endsWith('.pdf'));
+          if(exported.length===maxOrderFiles)break;
+          await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        const archived=exported.find(name=>name.startsWith('large-file - '));
+        if(!archived||exported.length!==maxOrderFiles||(await stat(join(folder,archived))).size!==bytes)throw new Error('Customer PDF archive is incomplete.');
+        await writeFile(join(root,'large-print-smoke.json'),JSON.stringify({bytes,orderFiles:files.length,archiveFiles:exported.length,
+          copies:options.copies,sequentialDuplexBatches:true,physicalPrintingExecuted:false}));
       }
 
       if(process.env.BLOOMCONNECT_SMOKE_PHOTO==='1'){
