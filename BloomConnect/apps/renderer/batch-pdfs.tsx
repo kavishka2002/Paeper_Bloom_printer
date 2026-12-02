@@ -66,6 +66,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
  const currentFile=files.find(file=>file.id===current);
  const currentSettings=fileSettings[current]??defaults;
  const [inspectedKey,setInspectedKey]=useState('');
+ const [inspectedCount,setInspectedCount]=useState(0);
  const inspectionKey=JSON.stringify(selected.map(id=>[id,needsPixelAnalysis(fileSettings[id]??defaults)]));
  const savedOrder=data.jobs.find(job=>job.id===orderId);
  useEffect(()=>{void window.bloom.call('pricingRules',null).then(setRules).catch(error)},[]);
@@ -73,6 +74,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
  useEffect(()=>{
   let live=true;
   setLoadProblem('');
+  setInspectedCount(0);
   void (async()=>{
    const documents:Record<string,DocumentInfo>={};
    const entries=JSON.parse(inspectionKey) as [string,boolean][];
@@ -80,6 +82,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
     const group=entries.slice(index,index+3);
     const inspected=await Promise.all(group.map(([id,analyse])=>inspectDocument(id,analyse)));
     for(const info of inspected)documents[info.id]=info;
+    if(live)setInspectedCount(index+group.length);
    }
    if(live){setInfos(documents);setInspectedKey(inspectionKey)}
   })().catch(e=>{if(live){setInfos({});setLoadProblem(e instanceof Error?e.message:String(e))}});
@@ -95,6 +98,14 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   if(entry.status==='Unconfirmed')for(const id of selection)unconfirmedFiles.add(id);
  }
  const remaining=selected.filter(id=>!covered.has(id));
+ const firstPendingSettings=remaining.length?fileSettings[remaining[0]]??defaults:undefined;
+ useEffect(()=>{
+  if(!printer||virtualPrinter||pdfDestination||busy||!firstPendingSettings)return;
+  // Query the first job's printer settings while the operator reviews the batch.
+  void (async()=>window.bloom.call('printerCapabilities',{
+   printer,settings:settingsFor(printer,firstPendingSettings),reuseRecent:true,warmPrintView:true
+  }))().catch(()=>{});
+ },[printer,virtualPrinter,pdfDestination,busy,firstPendingSettings]);
  const printerProblem=savedOrder?.status==='Cancelled'&&!pdfDestination?'Reopen the cancelled order before printing.':!printers.length?'Install or connect a printer in Windows, then click Refresh printers.':!printer?'Choose an available Windows printer.':'';
  const ready=rules!==undefined&&inspectedKey===inspectionKey&&selected.length>0&&selected.every(id=>!!infos[id]);
  let problem=loadProblem,quote:ReturnType<typeof calculateBulk>|undefined;
@@ -150,7 +161,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   let submitted=0;
   let sending='';
   try{
-   const settings=Object.fromEntries(selected.map(id=>[id,fileSettings[id]??defaults]));
+   const settings=Object.fromEntries(selected.map(id=>[id,batchPdfFileSchema.parse(settingsFor(printer,fileSettings[id]??defaults))]));
    let id=orderId;
    if(!id){
     const base=settingsFor(printer,defaults);
@@ -189,7 +200,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
      }
      setExports(previous=>[...previous,file]);
     }else{
-     await window.bloom.call('print',{...request,skipAutoMessages});
+     await window.bloom.call('print',{...request,skipAutoMessages,fastStart:submitted===0&&pendingFiles.length>1});
      setSubmissions(previous=>[...previous,...group]);
      if(onSubmitted)group.forEach(onSubmitted);
     }
@@ -318,7 +329,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    {!pdfDestination&&unconfirmedFiles.size>0&&<small>{unconfirmedFiles.size} PDFs need verification. Check the Windows print queue and the printer output. If nothing was queued or printed, close the Unconfirmed submission in Print Queue to make its PDFs available to send again.</small>}
    <details><summary>Export options</summary><Button className="quiet" disabled={!quote||!!problem||busy||editorOpen||selected.every(id=>exports.includes(id))} onClick={()=>void submit('export')}>Save prepared PDFs</Button></details>
    {problem&&<p role="alert">{problem}</p>}
-   {!problem&&selected.length>0&&!ready&&<small role="status">Reading the selected PDFs and shop rates…</small>}
+   {!problem&&selected.length>0&&!ready&&<small role="status">PDFs checked {inspectedCount} of {selected.length}. Preparing print estimate…</small>}
   </Panel>
   {billOpen&&savedOrder&&renderBill(savedOrder.id,()=>setBillOpen(false))}
  </div>;

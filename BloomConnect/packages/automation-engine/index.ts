@@ -1123,7 +1123,7 @@ const internal:Record<string,(input:never)=>unknown>={
   },
   printable({id}:{id:string}){job(id);return printFiles(id).map(id=>{const a=readyFile(id);return {mime:a.mime,path:join(mediaDir,a.path),name:a.name,id}})},
   printStart(input:Input<"print">){return store.atomic(()=>{
-    const {id,printer,skipAutoMessages:requestedPreference,...printOptions}=input;
+    const {id,printer,skipAutoMessages:requestedPreference,fastStart:_fastStart,...printOptions}=input;
     const order=job(id);
     if(order.status==='Cancelled')throw new Error('Reopen the cancelled order before printing.');
     const skipAutoMessages=schemas.print.shape.skipAutoMessages.parse(requestedPreference);
@@ -1134,8 +1134,13 @@ const internal:Record<string,(input:never)=>unknown>={
     const batch=printConfig?.batchPdfFiles;
     const mixed=!!printConfig?.pdfSettings&&Object.keys(printConfig.photoItems??{}).length>0&&files.some(file=>!printConfig.photoItems[file]);
     if(batch){
-      const proposed=JSON.stringify(batchPdfFileSchema.parse(input));
-      if(selection.some(file=>JSON.stringify(batchPdfFileSchema.parse(batch[file]))!==proposed))throw new Error('Every PDF submission must match its billed settings.');
+      const proposed=batchPdfFileSchema.parse(input);
+      if(selection.some(file=>{
+        const saved=batchPdfFileSchema.parse(batch[file]);
+        // Older orders could omit the adaptive setting while saving the default DPI.
+        const compatible=batchPdfFileSchema.parse({...saved,adaptiveRenderDpi:saved.adaptiveRenderDpi??proposed.adaptiveRenderDpi});
+        return JSON.stringify(compatible)!==JSON.stringify(proposed);
+      }))throw new Error('Every PDF submission must match its billed settings.');
     }
     const pending=rows<{settings:string|null}>("SELECT settings FROM print_queue WHERE job_id=? AND status IN ('Printing','Submitted','Unconfirmed')",id);
     if(pending.some(entry=>{

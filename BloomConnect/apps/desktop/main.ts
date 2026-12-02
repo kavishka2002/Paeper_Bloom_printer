@@ -184,6 +184,7 @@ function startPrintWindow(){
   void loaded.catch(()=>{});
   return {
     win,
+    loaded,
     async prepare(data:unknown){
       if(win.isDestroyed())throw new Error('Print view closed.');
       let timer:ReturnType<typeof setTimeout>|undefined;
@@ -208,13 +209,38 @@ function startPrintWindow(){
     }
   };
 }
+let idlePrintView:{window:ReturnType<typeof startPrintWindow>;expiry:NodeJS.Timeout}|undefined;
+function warmPrintView(){
+  if(idlePrintView||activePrintOperations)return;
+  const window=startPrintWindow();
+  const discard=()=>{
+    if(idlePrintView?.window!==window)return;
+    clearTimeout(idlePrintView.expiry);
+    idlePrintView=undefined;
+    main.removeListener('closed',discard);
+    window.close();
+  };
+  idlePrintView={window,expiry:setTimeout(discard,60_000)};
+  main.once('closed',discard);
+  window.win.once('closed',()=>main.removeListener('closed',discard));
+  void window.loaded.catch(discard);
+}
+function takePrintWindow(){
+  if(!idlePrintView)return startPrintWindow();
+  const {window,expiry}=idlePrintView;
+  idlePrintView=undefined;
+  clearTimeout(expiry);
+  if(!window.win.isDestroyed())return window;
+  window.close();
+  return startPrintWindow();
+}
 let activePrintOperations=0;
 async function printOrder(input:Input<'print'>,test=false){
   if(isPdfPrinter(input.printer))throw new Error('Use Save as PDF for the Microsoft Print to PDF device.');
   activePrintOperations++;
   let firstWindow:ReturnType<typeof startPrintWindow>|undefined;
   try{
-    firstWindow=startPrintWindow();
+    firstWindow=takePrintWindow();
     return await submitPrintOrder(input,firstWindow,test);
   }finally{
     firstWindow?.close();
@@ -268,10 +294,12 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
   let cancelled=false;
   let verifiedFeed:ManualFeedProfile|undefined;
   const canBatch=!test&&!virtual&&!manual&&!verified.photoBatch&&!Object.keys(verified.photoItems).length;
+  const fastStart=canBatch&&input.fastStart&&files.length===1&&!verified.booklet&&!verified.poster?.enabled&&
+    (verified.fileCopies[files[0].id]??verified.copies)===1;
   async function submitBatch(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse:boolean,rotate:boolean,batchOffset?:number){
     const renderInput=spoolCopies>1?{...pass,copies:1,fileCopies:{}}:pass;
     const {win}=printWindow;
-    await printWindow.prepare({input:renderInput,files,testDuplex:test,batchOffset,driverCopies:spoolCopies});
+    await printWindow.prepare({input:renderInput,files,testDuplex:test,batchOffset,driverCopies:spoolCopies,fastStart});
     if(reverse||rotate)await win.webContents.executeJavaScript(`{
       const sheets=[...document.querySelectorAll('.sheet')];
       if(${reverse})sheets[0].parentElement.append(...sheets.reverse());
@@ -433,7 +461,7 @@ else void app.whenReady().then(async()=>{
   licenseMonitor.unref();
   main=new BrowserWindow({...windowOptions,webPreferences:{...windowOptions.webPreferences,backgroundThrottling:process.env.BLOOMCONNECT_SMOKE_VISUAL!=='1'&&process.env.BLOOMCONNECT_SMOKE_PRINT!=='1'},width:1450,height:950,minWidth:1000,minHeight:700,backgroundColor:'#0a1028',show:false,paintWhenInitiallyHidden:true,title:'BloomConnect',autoHideMenuBar:true});
   lock(main);
-  startAppUpdates(main,trusted,()=>activePrintOperations>0||printViews.size>0);
+  startAppUpdates(main,trusted,()=>activePrintOperations>0||printViews.size>(idlePrintView?1:0));
   ipcMain.handle('bloom:license',async(event,action:unknown,value:unknown)=>{
     if(!trusted(event))throw new Error('Unauthorized license request.');
     if(action==='status')return syncLicensedEngine();
@@ -497,7 +525,12 @@ else void app.whenReady().then(async()=>{
       case 'appInfo':return {version:app.getVersion()};
       case 'supportAction':return performSupportAction(schemas.supportAction.parse(input).action,url=>shell.openExternal(url),value=>clipboard.writeText(value));
       case 'printers':return main.webContents.getPrintersAsync();
-      case 'printerCapabilities':{const request=schemas.printerCapabilities.parse(input);return queryCapabilities(join(__dirname,'windows.ps1'),request.printer,request.settings?normalizedSettings(request.settings):undefined,request.reuseRecent)}
+      case 'printerCapabilities':{
+        const request=schemas.printerCapabilities.parse(input);
+        const settings=request.settings?normalizedSettings(request.settings):undefined;
+        if(request.warmPrintView)warmPrintView();
+        return queryCapabilities(join(__dirname,'windows.ps1'),request.printer,settings,request.reuseRecent);
+      }
       case 'testDuplex':{
         const request=schemas.testDuplex.parse(input);
         await printOrder({id:'Duplex test',...request,nup:request.booklet?2:1,copies:1,colour:false,range:'',rotation:0,fit:'contain',layout:'single'},true);
@@ -802,8 +835,13 @@ else void app.whenReady().then(async()=>{
         await writeFile(join(root,'advanced-studio-booklet.png'),(await main.capturePage()).toPNG());
         main.webContents.debugger.detach();
         const options=schemas.print.parse({id:result.id,printer:'Smoke only - no submission',paper:'A4',renderDpi:300,copies:2,collate:true,colour:false,landscape:true,duplex:'shortEdge',range:'',rotation:0,fit:'contain',layout:'single',nup:2,booklet:true,binding:'left',marginMm:5,gapMm:2,borders:true});
-        const printWindow=startPrintWindow();
+        warmPrintView();
+        const warmed=idlePrintView?.window;
+        if(!warmed)throw new Error('The print renderer did not start in advance.');
+        await warmed.loaded;
+        const printWindow=takePrintWindow();
         try{
+          if(printWindow!==warmed)throw new Error('Printing did not reuse the warmed renderer.');
           await printWindow.prepare({input:options,files:[{id:result.file}]});
           const output=await printWindow.win.webContents.executeJavaScript(`(() => {
             const sheets=[...document.querySelectorAll('.sheet canvas')];

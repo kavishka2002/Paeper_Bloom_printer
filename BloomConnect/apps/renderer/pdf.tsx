@@ -6,14 +6,14 @@ import {getDocument,GlobalWorkerOptions,PDFDataRangeTransport} from 'pdfjs-dist'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {planPhotos,planDocument,plannedOutput,placementGeometry,photoPlacementGeometry,analysePixels,type DocumentInfo,type PlannedSide,type DocumentPlan} from '../../packages/printing/plan';
 import {normalizedSettings,type PrintSettings} from '../../packages/printing/settings';
-import {fitRasterDpi,printBatchEnd} from '../../packages/printing/raster-budget';
+import {fitRasterDpi,printBatchEnd,printSubmissionBatchEnd} from '../../packages/printing/raster-budget';
 import {orientedPaper} from '../../packages/printing/plan';
 import {duplexEdge,resolveDuplex} from '../../packages/printing/duplex';
 
 import type {FileReference,Input} from '../../packages/shared/contracts';
 GlobalWorkerOptions.workerSrc=worker;
 
-type PrintData={input:Input<'print'>;files:{id:string}[];testDuplex?:boolean;batchOffset?:number;driverCopies?:number};
+type PrintData={input:Input<'print'>;files:{id:string}[];testDuplex?:boolean;batchOffset?:number;driverCopies?:number;fastStart?:boolean};
 declare global{interface Window{printView:{load:()=>Promise<PrintData>;done:(error:string)=>void}}}
 export function openPdf(bytes:Uint8Array,password?:string){
   return pdf(bytes,{password});
@@ -413,7 +413,7 @@ export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=
 export async function preparePrint(){
   let inspectedSource:Source|undefined;
   try{
-    const {input,files,testDuplex,batchOffset,driverCopies}=await window.printView.load();
+    const {input,files,testDuplex,batchOffset,driverCopies,fastStart}=await window.printView.load();
     const options=normalizedSettings(input),root=document.getElementById('root')!;
     Object.assign(window,{__prepareNextPrintBatch:preparePrint});
     if(batchOffset){
@@ -485,11 +485,7 @@ export async function preparePrint(){
         dimensions=sideDimensions();
         softwareCopies=true;
       }
-      const regularEnd=printBatchEnd(dimensions,batchOffset,options.renderDpi,paired);
-      // Start the spooler quickly while later batches keep the normal raster budget.
-      const end=batchOffset===0&&regularEnd<dimensions.length
-        ?printBatchEnd(dimensions,0,options.renderDpi,paired,paired?2:1)
-        :regularEnd;
+      const end=printSubmissionBatchEnd(dimensions,batchOffset,options.renderDpi,paired,fastStart);
       if(end<=batchOffset)throw new Error('No remaining sides in this print batch.');
       if(end<dimensions.length)nextBatchOffset=end;
       dimensions=dimensions.slice(batchOffset,end);

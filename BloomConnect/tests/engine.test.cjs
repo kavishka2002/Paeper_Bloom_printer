@@ -833,11 +833,12 @@ test('PDF batch bills each layout once and permits distinct files to queue under
   const paperRates={A3:{mono:200,duplexMono:300},Legal:{mono:175,colour:700}};
   await engine.call('setup',{shop:'PDF batch test',language:'en',printer:'',mono:100,colour:400,photo:500,paperRates});
   assert.deepEqual((await engine.call('snapshot',null)).settings.paperRates,paperRates);
-  const paths=[join(root,'first.pdf'),join(root,'second.pdf')];
+  const paths=Array.from({length:60},(_,index)=>join(root,`batch-${index}.pdf`));
   for(const [index,path] of paths.entries())await writeFile(path,'%PDF-1.7\n% test '+index);
   await engine.call('importLocal',{paths,customer:null});
   const {attachments}=await engine.call('snapshot',null);
-  const [first,second]=paths.map(path=>attachments.find(file=>path.endsWith(file.name)).id);
+  const ids=paths.map(path=>attachments.find(file=>path.endsWith(file.name)).id);
+  const [first,second]=ids;
   const mono={paper:'A4',copies:1,colour:false,landscape:false,duplex:'simplex',range:'',nup:1};
   const colour={...mono,paper:'A3',copies:2,colour:true,landscape:true,duplex:'shortEdge',nup:2,booklet:true,signaturePages:4,binding:'right'};
   const common={printer:'Fixture only',rotation:0,fit:'contain',layout:'single'};
@@ -851,7 +852,7 @@ test('PDF batch bills each layout once and permits distinct files to queue under
   assert.equal(order.total,2250);
   assert.deepEqual(order.printSettings.orderAdjustments,{charge:500,discount:250});
   for(const [key,value] of Object.entries(colour))assert.equal(order.printSettings.batchPdfFiles[second][key],value);
-  const input={id,...common,...mono,fileSelection:[first]};
+  const input={id,...common,...mono,adaptiveRenderDpi:true,fileSelection:[first]};
   await assert.rejects(engine.call('printStart',{...input,fileSelection:[first,second]}),/billed settings/);
   const entry=await engine.call('printStart',input);
   await engine.call('printFinish',{id:entry,error:'',partial:false});
@@ -866,14 +867,19 @@ test('PDF batch bills each layout once and permits distinct files to queue under
   assert.deepEqual((await engine.call('snapshot',null)).queue.filter(entry=>entry.job_id===id).map(entry=>entry.status),['Completed','Completed']);
   await engine.call('stage',{id,status:'Ready for Pickup'});
   assert.equal((await engine.call('snapshot',null)).jobs.length,1);
-  const sameSettings=[first,second].map((file,index)=>({id:file,settings:{...calculations[0].settings,documentPages:index===0?4:5}}));
-  const bulk=await engine.call('order',{customer:null,files:[first,second],copies:1,paper:'A4',colour:false,price:0,charge:0,discount:0,
-   calculations:sameSettings,printSettings:{...common,...mono,batchPdfFiles:{[first]:mono,[second]:mono}}});
-  const group=await engine.call('printStart',{id:bulk,...common,...mono,fileSelection:[first,second]});
-  await engine.call('printFinish',{id:group,error:'',partial:false});
+  const sameSettings=ids.map(file=>({id:file,settings:calculations[0].settings}));
+  const autoDpi={...mono,renderDpi:150,adaptiveRenderDpi:true};
+  const bulk=await engine.call('order',{customer:null,files:ids,copies:1,paper:'A4',colour:false,price:0,charge:0,discount:0,
+   calculations:sameSettings,printSettings:{...common,...autoDpi,batchPdfFiles:Object.fromEntries(ids.map(file=>[file,autoDpi]))}});
+  await assert.rejects(engine.call('printStart',{id:bulk,...common,...autoDpi,adaptiveRenderDpi:false,fileSelection:[first]}),/billed settings/);
+  for(let offset=0;offset<ids.length;offset+=10){
+   const group=await engine.call('printStart',{id:bulk,...common,...autoDpi,fileSelection:ids.slice(offset,offset+10)});
+   await engine.call('printFinish',{id:group,error:'',partial:false});
+  }
   const bulkEntries=(await engine.call('snapshot',null)).queue.filter(item=>item.job_id===bulk);
-  assert.equal(bulkEntries.length,1);
-  assert.deepEqual(JSON.parse(bulkEntries[0].settings).fileSelection,[first,second]);
+  assert.equal(bulkEntries.length,6);
+  assert.ok(bulkEntries.every(entry=>entry.status==='Submitted'));
+  assert.deepEqual(new Set(bulkEntries.flatMap(entry=>JSON.parse(entry.settings).fileSelection)),new Set(ids));
  }finally{await engine.stop();await rm(root,{recursive:true,force:true})}
 });
 

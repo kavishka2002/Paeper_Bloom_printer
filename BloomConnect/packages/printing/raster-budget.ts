@@ -26,6 +26,14 @@ export function printBatchEnd(dimensions:readonly (readonly [number,number])[],o
  return end;
 }
 
+export function printSubmissionBatchEnd(dimensions:readonly (readonly [number,number])[],offset:number,dpi:number,paired:boolean,fastStart=false){
+ const end=printBatchEnd(dimensions,offset,dpi,paired);
+ // Send one complete sheet first when the rest of the document can follow in another job.
+ return offset===0&&(fastStart||end<dimensions.length)
+  ?printBatchEnd(dimensions,0,dpi,paired,paired?2:1)
+  :end;
+}
+
 export function fitRasterDpi(dimensions:readonly (readonly [number,number])[],requestedDpi:number){
  const pixelsAt=(dpi:number)=>dimensions.reduce((pixels,[width,height])=>
   pixels+rasterPixels(width,height,dpi),0);

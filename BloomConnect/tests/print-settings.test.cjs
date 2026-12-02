@@ -4,6 +4,14 @@ const mod={exports:{}};new Function('module','exports','require',code)(mod,mod.e
 const {sharpenPixels,enhancePixels,effectiveDpi,effectivePhotoPricing,quotePhotos,photoSizeKey,planPhotos,reorderPhotoFrames,tightPhotoFrame,constrainPhotoFrame,planDocument,plannedOutput,placementGeometry,analysePixels,normalizedSettings,validatePrinter}=mod.exports;
 const base={printer:'Test',paper:'A4',copies:1,colour:false,landscape:false,duplex:'simplex',range:'',rotation:0,fit:'contain',layout:'single'};
 const doc={id:'file',mime:'application/pdf',pages:Array.from({length:10},()=>({widthMm:210,heightMm:297,blank:false,ink:'mono',coverage:0}))};
+test('batch fast start sends the first complete sheet even when the whole document fits',()=>{
+ const sides=Array.from({length:6},()=>[210,297]);
+ const end=mod.exports.printSubmissionBatchEnd;
+ assert.equal(end(sides,0,150,false,true),1);
+ assert.equal(end(sides,0,150,true,true),2);
+ assert.equal(end(sides,2,150,true,true),6);
+ assert.equal(end(sides,0,150,true),6);
+});
 test('new document jobs prefer 300 DPI when a single sheet fits the raster limit',()=>{
  assert.equal(mod.exports.defaultDocumentDpi('A4'),300);
  assert.equal(mod.exports.defaultDocumentDpi('A3'),300);
