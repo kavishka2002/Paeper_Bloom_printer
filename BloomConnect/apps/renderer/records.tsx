@@ -1,5 +1,5 @@
 import {maxOrderFiles} from '../../packages/printing/limits';
-import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {Fragment,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {FileText,Plus,Printer,ScanLine,ShoppingBag,Users,Wallet} from 'lucide-react';
 import {DetailDrawer,StatCard,Tabs} from './design';
 import type {Attachment,Customer} from '../../packages/shared/contracts';
@@ -7,7 +7,7 @@ import {useData,Panel,Button,Badge,Table,Empty,match,money,name,stamp,orderStatu
 import {useWorkspace} from './state';
 import {DocumentPreview,DocumentThumbnail,documentPageCount} from './pdf';
 import {ScannerDialog} from './scanner';
-import {unreadInboxMessage,visibleInboxMessage} from './inbox-messages';
+import {inboxDate,inboxMessageGroups,unreadInboxMessage,visibleInboxMessage} from './inbox-messages';
 const noCount=()=>{};
 const formatBytes=(bytes:number)=>bytes>=1024**3?`${(bytes/1024**3).toFixed(2)} GB`:bytes>=1024**2?`${(bytes/1024**2).toFixed(1)} MB`:`${Math.ceil(bytes/1024)} KB`;
 export function InboxView(){
@@ -52,8 +52,8 @@ export function InboxView(){
    for(const id of Array.isArray(ids)?ids:order.files)submittedPdfs.add(id);
   }catch{for(const id of order.files)submittedPdfs.add(id)}
  }
- const incomingPdfs=customerFiles.filter(file=>file.status==='Ready'&&file.mime==='application/pdf'&&file.message_id&&incomingIds.has(file.message_id)&&!submittedPdfs.has(file.id));
- const incomingBatch=incomingPdfs.slice(0,maxOrderFiles).reverse();
+ const latestPdfs=customerFiles.filter(file=>file.status==='Ready'&&file.mime==='application/pdf'&&file.message_id&&incomingIds.has(file.message_id)&&!submittedPdfs.has(file.id));
+ const latestPdfBatch=latestPdfs.slice(0,maxOrderFiles).reverse();
  function toggleFile(id:string,checked:boolean){
   setSelectedFiles(items=>checked?(items.includes(id)?items:[...items,id]):items.filter(item=>item!==id));
  }
@@ -101,32 +101,42 @@ export function InboxView(){
    setChatSync({id,text:text+(result.partial?' WhatsApp could only return history already loaded in this session.':'')});
   }catch(e){error(e)}finally{setSyncingChat('')}
  }
- const conversations=data.customers.map(c=>({c,list:messagesByCustomer.get(c.id)??[]})).filter(({c,list})=>list.length>0&&match(query,c.name,c.phone)&&(!unread||list.some(unreadInboxMessage))).sort((a,b)=>(b.list.at(-1)?.created??b.c.last).localeCompare(a.list.at(-1)?.created??a.c.last));
+ const conversations=data.customers.map(c=>{
+  const list=messagesByCustomer.get(c.id)??[];
+  return {c,list,count:list.filter(unreadInboxMessage).length};
+ }).filter(({c,list,count})=>list.length>0&&match(query,c.name,c.phone)&&(!unread||count>0))
+  .sort((a,b)=>Number(b.count>0)-Number(a.count>0)||(b.list.at(-1)?.created??b.c.last).localeCompare(a.list.at(-1)?.created??a.c.last));
  const messages=messagesByCustomer.get(active?.id??'')??[];
- const nearbyPhotos=useMemo(()=>{
-  const groups=new Map<string,Attachment[]>();
-  let group:Attachment[]=[];
-  let first='',previousTime=0;
-  for(const message of messages){
-   const images=filesByMessage.get(message.id)?.filter(file=>file.customer_id===message.customer_id&&file.mime.startsWith('image/'))??[];
-   const time=Date.parse(message.created);
-   if(message.direction!=='incoming'||images.length!==1||!Number.isFinite(time)){group=[];continue}
-   if(!group.length||time<previousTime||time-previousTime>10000){group=[];first=message.id}
-   group.push(images[0]);
-   if(group.length===2)groups.set(first,group);
-   previousTime=time;
-  }
-  return groups;
- },[messages,filesByMessage]);
+ const groups=useMemo(()=>inboxMessageGroups(messages,message=>message.kind==='image'||
+  !!filesByMessage.get(message.id)?.some(file=>file.mime.startsWith('image/'))),[messages,filesByMessage]);
+ const now=new Date();
  const history=useRef<HTMLDivElement>(null), followNewest=useRef(true), openedCustomer=useRef<string|undefined>(undefined);
  const newest=messages.at(-1)?.id;
+ const firstUnread=messages.find(unreadInboxMessage)?.id;
+ const [unreadAnchor,setUnreadAnchor]=useState<{customer:string;message:string}|null>(null);
+ const firstUnreadMarker=useRef<HTMLDivElement>(null);
+ const selectedChat=active?.id===state.customer?active?.id:undefined;
  const unreadInChat=messages.filter(unreadInboxMessage);
  const unreadKey=unreadInChat.map(message=>message.id).join('|');
  useEffect(()=>{if(active?.id&&active.id===state.customer&&unreadKey)void run('read',{id:active.id})},[active?.id,state.customer,unreadKey]);
  useLayoutEffect(()=>{
-  if(openedCustomer.current!==active?.id){openedCustomer.current=active?.id;followNewest.current=true}
+  if(openedCustomer.current!==selectedChat){
+   openedCustomer.current=selectedChat;
+   followNewest.current=true;
+   if(selectedChat&&firstUnread){
+    setUnreadAnchor({customer:selectedChat,message:firstUnread});
+    const area=history.current;
+    const marker=firstUnreadMarker.current;
+    if(area&&marker){
+     area.scrollTop+=marker.getBoundingClientRect().top-area.getBoundingClientRect().top;
+     followNewest.current=area.scrollHeight-area.scrollTop-area.clientHeight<60;
+    }
+    return;
+   }
+   setUnreadAnchor(null);
+  }
   if(history.current&&followNewest.current)history.current.scrollTop=history.current.scrollHeight;
- },[active?.id,newest]);
+ },[active?.id,newest,selectedChat]);
  const connected=webConnected||data.connection.status==="API reachable";
  return <div className="stack whatsapp-inbox" data-connected={connected}>
  {!connected&&<div className="connection inbox-connection">
@@ -135,18 +145,38 @@ export function InboxView(){
  </div>}
  <div className="inbox-layout panel">
  <aside className="conversation-list"><div className="padded stack"><h2>Conversations</h2>{data.connection.mode==="web"&&data.connection.status==="Connected"&&<><Button className="secondary" disabled={data.connection.sync?.startsWith("Syncing")} onClick={()=>void run("webSync",null)}>Sync recent chats</Button>{data.connection.sync&&<p className="subtle" role="status">{data.connection.sync}</p>}</>}<input aria-label="Find a conversation" placeholder="Find a conversation" value={query} onChange={e=>setQuery(e.target.value)}/><label className="check"><input type="checkbox" checked={unread} onChange={e=>setUnread(e.target.checked)}/> Unread only</label></div>
- {conversations.map(({c,list})=><button key={c.id} className={'conversation '+(active?.id===c.id?'selected':'')} onClick={()=>{state.set({customer:c.id});setDraft('');setSelectedFiles([]);setPreviewFileId('')}}><span className="avatar">{c.name[0]}</span><span><strong>{c.name}</strong><small>{c.phone}</small><small>{list.at(-1)?.body||list.at(-1)?.kind}</small><small>{stamp(list.at(-1)?.created??c.last)}</small></span>{list.some(unreadInboxMessage)&&<i className="unread unread-count" aria-label={list.filter(unreadInboxMessage).length+" unread"}>{list.filter(unreadInboxMessage).length}</i>}</button>)}
+ {conversations.map(({c,list,count})=><button key={c.id} data-unread={count>0} className={'conversation '+(active?.id===c.id?'selected':'')} onClick={()=>{state.set({customer:c.id});setDraft('');setSelectedFiles([]);setPreviewFileId('')}}><span className="avatar">{c.name[0]}</span><span><strong>{c.name}</strong><small>{c.phone}</small><small>{list.at(-1)?.body||list.at(-1)?.kind}</small><small>{stamp(list.at(-1)?.created??c.last)}</small></span>{count>0&&<i className="unread unread-count" aria-label={count+" unread"}>{count}</i>}</button>)}
  {!conversations.length&&<Empty title="No conversations found"><p>Search for a customer by name or number, or sync recent chats after connecting.</p></Empty>}</aside>
- <section className="chat"><label className="check quick-pdf-toggle"><input type="checkbox" checked={state.autoPdfPrint} onChange={event=>{const enabled=event.target.checked;localStorage.setItem('autoPdfPrint',enabled?'on':'off');state.set({autoPdfPrint:enabled})}}/> Open print preview for new PDFs</label>{active?<><div className="chat-title"><span className="avatar">{active.name[0]}</span><div><strong>{active.name}</strong><p>{active.phone}</p></div><Button className="secondary chat-details-toggle" onClick={()=>setDetailsCustomer(active.id)}>Customer details</Button></div><div ref={history} className="chat-history" onScroll={e=>{const area=e.currentTarget;followNewest.current=area.scrollHeight-area.scrollTop-area.clientHeight<60}}>{messages.map(m=>{
- const attachments=filesByMessage.get(m.id)??[];
- const album=attachments.filter(file=>file.customer_id===active.id&&file.mime.startsWith('image/'));
- const photoGroup=album.length>1?album:nearbyPhotos.get(m.id)??[];
+ <section className="chat"><label className="check quick-pdf-toggle"><input type="checkbox" checked={state.autoPdfPrint} onChange={event=>{const enabled=event.target.checked;localStorage.setItem('autoPdfPrint',enabled?'on':'off');state.set({autoPdfPrint:enabled})}}/> Open print preview for new PDFs</label>{active?<><div className="chat-title"><span className="avatar">{active.name[0]}</span><div><strong>{active.name}</strong><p>{active.phone}</p></div><div className="actions chat-title-actions">
+ <Button disabled={!latestPdfBatch.length} onClick={()=>openPrintFiles(latestPdfBatch,true)} title={latestPdfBatch.length?'Open the latest received PDFs in print preview':'No received PDFs ready to print'}><Printer size={15}/> Print latest PDFs{latestPdfBatch.length>0&&' ('+latestPdfBatch.length+')'}</Button>
+ <Button className="secondary" onClick={()=>setDetailsCustomer(active.id)}>Customer details</Button>
+ </div></div><div ref={history} className="chat-history" onScroll={e=>{const area=e.currentTarget;followNewest.current=area.scrollHeight-area.scrollTop-area.clientHeight<60}}>{groups.map((group,index)=>{
+ const first=group[0];
+ const day=inboxDate(first.created,now);
+ const previousDay=index>0?inboxDate(groups[index-1][0].created,now):undefined;
+ const unreadId=unreadAnchor?.customer===active.id?unreadAnchor.message:firstUnread;
+ const showUnread=group.some(message=>message.id===unreadId);
+ const photoGroup=group.flatMap(message=>(filesByMessage.get(message.id)??[]).filter(file=>
+  file.mime.startsWith('image/')||(!file.mime&&message.kind==='image')));
+ const isAlbum=group.some(message=>message.kind==='album'||message.album_id);
  const albumReady=photoGroup.every(file=>file.status==='Ready');
- return <div className={'bubble '+m.direction} key={m.id}><div>{m.body||(!attachments.length?m.kind:'')}</div>
+ return <Fragment key={first.id}>
+ {day&&day!==previousDay&&<div className="chat-date"><time dateTime={first.created}>{day}</time></div>}
+ {showUnread&&<div className="chat-unread-divider" ref={firstUnreadMarker}>Unread messages</div>}
+ <div className={'bubble '+first.direction} data-unread={group.some(unreadInboxMessage)}>
+  {isAlbum&&photoGroup.length===0&&<div className="stack">
+  <span>Album photos unavailable</span>
+  {webConnected&&<Button className="secondary" disabled={!!syncingChat} onClick={()=>void loadChatDocuments(active.id)}>{syncingChat?'Syncing chat...':'Sync chat attachments'}</Button>}
+ </div>}
  {photoGroup.length>1&&<div className="stack chat-album-print">
-  <Button className="secondary" disabled={!albumReady||photoGroup.length>40} onClick={()=>openPrintFiles(photoGroup)}><Printer size={14}/> {album.length>1?'Print album':'Review nearby photos'} ({photoGroup.length} photos)</Button>
+  <Button className="secondary" disabled={!albumReady||photoGroup.length>40} onClick={()=>openPrintFiles(photoGroup)}><Printer size={14}/> {isAlbum?'Print album':'Review nearby photos'} ({photoGroup.length} photos)</Button>
   {(!albumReady||photoGroup.length>40)&&<small>{photoGroup.length>40?'Select up to 40 photos for one order.':'Download these photos to print them together.'}</small>}
  </div>}
+ <div className={photoGroup.length>1?'chat-photo-grid':undefined}>
+ {group.filter(message=>message.kind!=='album').map(m=>{
+ const attachments=filesByMessage.get(m.id)??[];
+ return <div className="chat-message-content" key={m.id}>
+ {m.body||(!attachments.length?m.kind:'')}
  {attachments.map(a=><div className="chat-message-file" key={a.id}>
  <button className="file-link" onClick={()=>showFile(a)}><FileText size={16}/>{a.name} · {a.status}</button>
  {a.status==='Needs conversion'&&/\.(docx?|pptx?)$/i.test(a.name)&&<div className="actions"><Button className="secondary" disabled={!!convertingOffice} onClick={()=>void printOffice(a)}><Printer size={14}/> {convertingOffice===a.id?'Converting…':'Convert & print'}</Button></div>}
@@ -160,10 +190,11 @@ export function InboxView(){
  <Button className="quiet" onClick={()=>openPrintFiles([a])}><Printer size={14}/> Print photo</Button>
  <Button className="quiet" onClick={()=>state.set({view:'Documents',attachment:a.id,scannerAttachment:a.id})}><ScanLine size={14}/> Auto Scan &amp; Clean</Button>
  </div></>}
- </div>)}<small>{stamp(m.created)} · {m.status}</small></div>})}</div>
- {(selectedPdfs.length>0||selectedPhotos.length>0||incomingBatch.length>1)&&<div className="actions chat-pdf-toolbar">
+ </div>)}<small>{new Date(m.created).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} &middot; {m.status}</small></div>})}
+ </div>
+ </div></Fragment>})}</div>
+ {(selectedPdfs.length>0||selectedPhotos.length>0)&&<div className="actions chat-pdf-toolbar">
   {selectedPdfs.length>0&&<Button disabled={selectedPdfs.length>maxOrderFiles} onClick={()=>openPrintFiles(selectedPdfs,true)}>Review selected PDFs ({selectedPdfs.length})</Button>}
-  {!selectedPdfs.length&&incomingBatch.length>1&&<Button onClick={()=>openPrintFiles(incomingBatch,true)}><Printer size={15}/> {incomingPdfs.length>maxOrderFiles?'Review latest '+maxOrderFiles+' PDFs':'Review received PDFs ('+incomingBatch.length+')'}</Button>}
   {selectedPhotos.length>0&&<Button disabled={selectedPhotos.length>40} onClick={()=>openPrintFiles(selectedPhotos)}>Review selected photos ({selectedPhotos.length})</Button>}
   {picked.length>0&&<Button className="quiet" onClick={()=>setSelectedFiles([])}>Clear selection</Button>}
   {(selectedPdfs.length>maxOrderFiles||selectedPhotos.length>40)&&<small role="status">Choose up to {maxOrderFiles} PDFs or 40 photos per order.</small>}

@@ -62,6 +62,9 @@ export function openDatabase(path:string){
       CREATE TABLE notification_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,notification_id TEXT NOT NULL REFERENCES notification_outbox(id),attempted TEXT NOT NULL,result TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
       PRAGMA user_version=5; COMMIT;`);
   }
+  if(Number(db.prepare('PRAGMA user_version').get()?.user_version)===5){
+    db.exec('BEGIN; ALTER TABLE messages ADD COLUMN album_id TEXT; PRAGMA user_version=6; COMMIT;');
+  }
   const orm=drizzle(async()=>{throw new Error('Use the synchronous SQLite executor.')});
   const dialect=new SQLiteSyncDialect();
   const query=(statement:SQLWrapper)=>dialect.sqlToQuery(statement.getSQL());

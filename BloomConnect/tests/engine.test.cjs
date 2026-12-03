@@ -5,10 +5,30 @@ const {mkdtemp,writeFile,readFile,rm}=require('node:fs/promises');
 const {tmpdir}=require('node:os');
 const {join,resolve}=require('node:path');
 const {buildSync}=require('esbuild');
-const helper=buildSync({stdin:{contents:"export {selectPages} from './packages/printing/layout'; export {signed} from './packages/whatsapp-adapters/cloud'; export {installWhatsAppAuthStateFallback,whatsappAuthStateFromPage,whatsappAccountIsReadyFromPage} from './packages/whatsapp-adapters/auth-state';",resolveDir:process.cwd()},write:false,bundle:true,platform:'node',format:'cjs'}).outputFiles[0].text;
+const helper=buildSync({stdin:{contents:"export {selectPages} from './packages/printing/layout'; export {inboxDate,inboxMessageGroups} from './apps/renderer/inbox-messages'; export {signed} from './packages/whatsapp-adapters/cloud'; export {installWhatsAppAuthStateFallback,whatsappAuthStateFromPage,whatsappAccountIsReadyFromPage} from './packages/whatsapp-adapters/auth-state';",resolveDir:process.cwd()},write:false,bundle:true,platform:'node',format:'cjs'}).outputFiles[0].text;
 const sandbox={exports:{}};
 new Function('module','exports','require',helper)(sandbox,sandbox.exports,require);
-const {selectPages,signed,installWhatsAppAuthStateFallback,whatsappAuthStateFromPage,whatsappAccountIsReadyFromPage}=sandbox.exports;
+const {selectPages,inboxDate,inboxMessageGroups,signed,installWhatsAppAuthStateFallback,whatsappAuthStateFromPage,whatsappAccountIsReadyFromPage}=sandbox.exports;
+test('inbox groups album photos and keeps chat dates separate',()=>{
+ const message=(id,kind,created,album_id)=>({id,kind,created,album_id,direction:'incoming'});
+ const beforeMidnight=new Date(2026,11,2,23,59,59).toISOString();
+ const afterMidnight=new Date(2026,11,3,0,0,1).toISOString();
+ const messages=[
+  message('true_123@c.us_album','album',beforeMidnight),
+  message('note','text',beforeMidnight),
+  message('photo1','image',beforeMidnight,'album'),
+  message('photo2','image',beforeMidnight,'album'),
+  message('photo3','image',afterMidnight,'album'),
+  message('photo4','image',afterMidnight),
+ ];
+ const groups=inboxMessageGroups(messages,m=>m.kind==='image');
+ assert.deepEqual(groups.map(group=>group.map(m=>m.id)),[
+  ['true_123@c.us_album','photo1','photo2'],['note'],['photo3'],['photo4']
+ ]);
+ const now=new Date(2026,11,3,12);
+ assert.equal(inboxDate(beforeMidnight,now),'Yesterday');
+ assert.equal(inboxDate(afterMidnight,now),'Today');
+});
 test('page ranges are sorted, deduplicated and bounded',()=>{
  assert.deepEqual(selectPages('3, 1-3, 5',5),[1,2,3,5]);
  assert.throws(()=>selectPages('0',5));
@@ -712,7 +732,7 @@ test('calculated orders persist exact per-file totals, settings and reasoned ove
  }finally{await engine.stop();await rm(root,{recursive:true,force:true})}
 });
 
-test('v2 to v5 migration preserves customers, orders, payments and supports repeated startup',async()=>{
+test('v2 to v6 migration preserves customers, orders, payments and supports repeated startup',async()=>{
  const root=await mkdtemp(join(tmpdir(),'bloom-migration-'));
  let engine=start(root);
  try{
@@ -726,15 +746,15 @@ test('v2 to v5 migration preserves customers, orders, payments and supports repe
   await engine.stop();
   const {DatabaseSync}=require('node:sqlite');
   const db=new DatabaseSync(join(root,'bloomconnect.sqlite'));
-  // Recreate the previous version's exact schema by removing only new, empty tables in this isolated fixture.
-  db.exec('DROP TABLE notification_attempts; DROP TABLE notification_outbox; DROP TABLE print_calculations; DROP TABLE print_order_config; PRAGMA user_version=2;');db.close();
+  // Recreate the previous version's exact schema by dropping the newer schema additions in this isolated fixture.
+  db.exec('DROP TABLE notification_attempts; DROP TABLE notification_outbox; DROP TABLE print_calculations; DROP TABLE print_order_config; ALTER TABLE messages DROP COLUMN album_id; PRAGMA user_version=2;');db.close();
   engine=start(root);
   const after=await engine.call('snapshot',null);
   assert.equal(after.settings.shop,'Existing shop');assert.equal(after.customers[0].notes,'Keep this');assert.equal(after.jobs[0].total,1000);assert.equal(after.jobs[0].paid,500);
   assert.deepEqual(after.jobs[0].calculations,[]);assert.equal(after.attachments[0].id,file);
   await engine.stop();engine=start(root);assert.equal((await engine.call('snapshot',null)).jobs[0].id,id);
   const check=new DatabaseSync(join(root,'bloomconnect.sqlite'),{readOnly:true});
-  assert.equal(check.prepare('PRAGMA user_version').get().user_version,5);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
+  assert.equal(check.prepare('PRAGMA user_version').get().user_version,6);assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(),[]);check.close();
  }finally{await engine.stop();await rm(root,{recursive:true,force:true})}
 });
 

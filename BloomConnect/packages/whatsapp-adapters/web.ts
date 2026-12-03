@@ -8,9 +8,17 @@ import {launch,type Browser,type ConsoleMessage,type HTTPRequest,type Page} from
 import {installWhatsAppAuthStateFallback,whatsappAccountIsReadyFromPage,whatsappAuthStateFromPage} from './auth-state';
 export {whatsappAuthStateFromPage} from './auth-state';
 
-export type WebMessage={id:string;phone:string;name:string;kind:string;text:string;created:string;chat?:string;outgoing?:boolean;unread?:boolean;file?:{remote:string;name:string}};
+export type WebMessage={id:string;phone:string;name:string;kind:string;text:string;created:string;chat?:string;outgoing?:boolean;unread?:boolean;albumId?:string;file?:{remote:string;name:string}};
 type Identity={chat:string;phone:string;name:string};
 type MessageFields=Pick<Message,'id'|'timestamp'|'type'|'body'|'fromMe'|'hasMedia'|'rawData'|'from'|'to'>;
+export function albumParentId(raw:unknown):string|undefined{
+  const {associationType,parentMsgKey}=(raw??{}) as {associationType?:unknown;parentMsgKey?:unknown};
+  if(associationType!=='MEDIA_ALBUM')return;
+  if(typeof parentMsgKey==='string')return parentMsgKey||undefined;
+  const key=parentMsgKey as {_serialized?:unknown;$1?:unknown;id?:unknown}|undefined;
+  const id=key?._serialized??key?.$1??key?.id;
+  return typeof id==='string'&&id?id:undefined;
+}
 type DirectChatModel={id:{_serialized:string};formattedTitle?:string;t?:number;isGroup:false};
 const DirectChat=Reflect.get(require('whatsapp-web.js'),'Chat') as new (client:Client,model:DirectChatModel)=>Chat;
 type QRInfo={clientId:string;generatedAt:string};
@@ -580,8 +588,8 @@ export class WebAdapter {
       this.incoming.set(id,msg as Message);
       if(this.incoming.size>250)this.incoming.delete(this.incoming.keys().next().value!);
     }
-    const text=file&&!msg.hasMedia?(typeof raw?.caption==='string'?raw.caption:''):msg.body??'';
-    return {...identity,id,kind,text,created:new Date(timestamp*1000).toISOString(),outgoing:msg.fromMe,file};
+    const text=kind==='album'?'':file&&!msg.hasMedia?(typeof raw?.caption==='string'?raw.caption:''):msg.body??'';
+    return {...identity,id,kind,text,created:new Date(timestamp*1000).toISOString(),outgoing:msg.fromMe,albumId:albumParentId(raw),file};
   }
   async syncCachedMessages(needsImport:(message:MessageFields)=>boolean,consume:(messages:WebMessage[])=>void){
     const page=this.client?.pupPage;
@@ -591,6 +599,7 @@ export class WebAdapter {
       type Msg={
         id?:{_serialized?:string;$1?:string;id?:string;remote?:Wid;fromMe?:boolean};
         from?:Wid;to?:Wid;t?:number;type?:MessageFields['type'];body?:string;caption?:string;
+        associationType?:string;parentMsgKey?:string|{_serialized?:string;$1?:string;id?:string};
         filename?:string;notifyName?:string;pollName?:string;eventName?:string;directPath?:string;isNotification?:boolean;isNewMsg?:boolean;
       };
       type Collection={getModelsArray?:()=>Msg[]};
@@ -608,7 +617,9 @@ export class WebAdapter {
         return [{id:{_serialized:id,id:key?.id??'',fromMe,remote},fromMe,from:fromMe?wid(msg.from):remote,to:fromMe?remote:wid(msg.to),
           type:msg.type,timestamp:msg.t,hasMedia:!!msg.directPath,unread:!fromMe&&msg.isNewMsg===true,
           body:msg.directPath?msg.caption??'':msg.body??msg.pollName??msg.eventName??'',
-          rawData:{filename:msg.filename,caption:msg.caption,notifyName:msg.notifyName}}];
+          rawData:{filename:msg.filename,caption:msg.caption,notifyName:msg.notifyName,
+            associationType:msg.associationType,parentMsgKey:typeof msg.parentMsgKey==='object'&&msg.parentMsgKey
+              ?{_serialized:msg.parentMsgKey._serialized,$1:msg.parentMsgKey.$1,id:msg.parentMsgKey.id}:msg.parentMsgKey}}];
       })??[];
     },[...this.checkedCachedIds]));
     const identities=new Map<string,Promise<Identity>>();

@@ -17,7 +17,7 @@ import {join,basename} from 'node:path';
 import {type SQLInputValue} from 'node:sqlite';
 import sharp from 'sharp';
 import {openDatabase} from '../database';
-import {WebAdapter,isWhatsAppSystemMessage,type WebMessage} from '../whatsapp-adapters/web';
+import {WebAdapter,albumParentId,isWhatsAppSystemMessage,type WebMessage} from '../whatsapp-adapters/web';
 import {CloudAdapter,collect,signed,webhook} from '../whatsapp-adapters/cloud';
 import {schemas,type Attachment,type Customer,type Job,type Message,type Rule,type Snapshot,type Input,type Operation} from '../shared/contracts';
 import {notificationTemplates} from '../shared/notification-templates';
@@ -165,8 +165,8 @@ function snapshot():Snapshot{
  return {
   settings:store.setting('shop'),customers:rows('SELECT * FROM customers ORDER BY last DESC'),
   messages:activeAccount
-    ?rows('SELECT id,customer_id,body,kind,direction,status,created,unread FROM messages WHERE account_id=? ORDER BY created',activeAccount)
-    :connection.mode==='web'?[]:rows('SELECT id,customer_id,body,kind,direction,status,created,unread FROM messages ORDER BY created'),
+    ?rows('SELECT id,customer_id,body,kind,direction,status,created,unread,album_id FROM messages WHERE account_id=? ORDER BY created',activeAccount)
+    :connection.mode==='web'?[]:rows('SELECT id,customer_id,body,kind,direction,status,created,unread,album_id FROM messages ORDER BY created'),
   attachments:rows<Attachment>('SELECT '+attachmentFields+' FROM attachments ORDER BY created DESC').map(file=>({...file,download:downloadStatus.get(file.id)})),
   jobs:rows<Job>(jobQuery+' ORDER BY j.id DESC').map(j=>({...j,skipAutoMessages:skipsAutoMessages(j.id),files:printFiles(j.id),printSettings:JSON.parse(row<{settings:string}>('SELECT settings FROM print_order_config WHERE job_id=?',j.id)?.settings??'null')??undefined,calculations:rows<{attachment_id:string;input:string;result:string}>('SELECT * FROM print_calculations WHERE job_id=?',j.id).map(c=>({id:c.attachment_id,settings:JSON.parse(c.input),result:JSON.parse(c.result)}))})),
   payments:rows('SELECT * FROM payments ORDER BY created DESC'),queue:rows('SELECT * FROM print_queue ORDER BY created DESC'),
@@ -387,7 +387,7 @@ async function reply(id:string,text:string,automated=false,expectedAccount?:stri
   const alias=webReply?row<{key:string}>('SELECT key FROM settings WHERE substr(key,1,?)=? AND value=? ORDER BY key LIMIT 1',aliasPrefix.length,aliasPrefix,JSON.stringify(id))?.key.slice(aliasPrefix.length):undefined;
   if(!customer.phone&&!alias)throw new ReplyBlocked('WhatsApp could not identify the recipient for this conversation.');
   const message=webReply?await webReply.send(customer.phone,text,alias):await current.send(customer.phone,text);
-  run("INSERT INTO messages VALUES (?,?,?,?,?,'outgoing','accepted',?,0) ON CONFLICT(id) DO UPDATE SET status=CASE WHEN messages.status='history' THEN 'accepted' ELSE messages.status END",message,account,id,text,'text',now());return message;
+  run("INSERT INTO messages (id,account_id,customer_id,body,kind,direction,status,created,unread) VALUES (?,?,?,?,?,'outgoing','accepted',?,0) ON CONFLICT(id) DO UPDATE SET status=CASE WHEN messages.status='history' THEN 'accepted' ELSE messages.status END",message,account,id,text,'text',now());return message;
 }
 type Event={jobId?:string;id:string;kind:string;customer:string|null;file?:string;text?:string};
 function matches(rule:Rule,event:Event){
@@ -471,12 +471,14 @@ function ingestAttachment(customer:string,msg:WebMessage,imports:string[]){
   if(!msg.file)return;
   const existing=row<{id:string;status:string}>('SELECT id,status FROM attachments WHERE message_id=?',msg.id);
   const id=existing?.id??randomUUID();
-  if(!existing)run('INSERT INTO attachments (id,customer_id,message_id,name,status,created,remote) VALUES (?,?,?,?,?,?,?)',id,customer,msg.id,basename(msg.file.name).slice(0,180),msg.outgoing?'Available to download':'Pending',msg.created,msg.file.remote);
-  if(!msg.outgoing&&(!existing||existing.status==='Available to download'||existing.status==='Pending'))imports.push(id);
+  const downloadNow=!msg.outgoing||!!msg.albumId;
+  if(!existing)run('INSERT INTO attachments (id,customer_id,message_id,name,status,created,remote) VALUES (?,?,?,?,?,?,?)',id,customer,msg.id,basename(msg.file.name).slice(0,180),downloadNow?'Pending':'Available to download',msg.created,msg.file.remote);
+  if(downloadNow&&(!existing||existing.status==='Available to download'||existing.status==='Pending'))imports.push(id);
 }
 function ingest(account:string,msg:WebMessage,events:Event[],imports:string[],historical=false){
   if(account.startsWith('web:')&&isWhatsAppSystemMessage(msg.kind))return;
   const prior=row<Message>('SELECT * FROM messages WHERE id=?',msg.id);
+  if(prior&&msg.albumId&&prior.album_id!==msg.albumId)run('UPDATE messages SET album_id=? WHERE id=?',msg.albumId,msg.id);
   if(prior&&(historical||prior.status!=='history'||prior.direction!=='incoming')){
     if(prior.kind==='ciphertext'&&msg.kind!=='ciphertext'){
       run('UPDATE messages SET kind=?,body=? WHERE id=?',msg.kind,msg.text.slice(0,4096),msg.id);
@@ -498,9 +500,9 @@ function ingest(account:string,msg:WebMessage,events:Event[],imports:string[],hi
   run('INSERT OR IGNORE INTO conversations VALUES (?,?)',account,customer);
   const body=msg.text.slice(0,4096);
   if(prior)run("UPDATE messages SET body=?,kind=?,status='received',unread=1 WHERE id=?",body,msg.kind,msg.id);
-  else run('INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?)',msg.id,account,customer,body,msg.kind,msg.outgoing?'outgoing':'incoming',historical||msg.outgoing?'history':'received',msg.created,!msg.outgoing&&(!historical||msg.unread)?1:0);
+  else run('INSERT INTO messages (id,account_id,customer_id,body,kind,direction,status,created,unread,album_id) VALUES (?,?,?,?,?,?,?,?,?,?)',msg.id,account,customer,body,msg.kind,msg.outgoing?'outgoing':'incoming',historical||msg.outgoing?'history':'received',msg.created,!msg.outgoing&&(!historical||msg.unread)?1:0,msg.albumId??null);
   ingestAttachment(customer,msg,imports);
-  if(historical||msg.outgoing)return;
+  if(historical||msg.outgoing||msg.kind==='album')return;
   events.push({id:msg.id,kind:'message',customer,text:body});
 }
 function processIncoming(events:Event[],imports:string[],live=false){
@@ -525,12 +527,13 @@ function saveWebHistory(current:WebAdapter,messages:WebMessage[],prioritizeUnrea
   processIncoming([],imports);
 }
 function needsWebImport(current:WebAdapter):Parameters<WebAdapter['syncCachedMessages']>[0]{
-  const lookup=db.prepare('SELECT m.kind,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
+  const lookup=db.prepare('SELECT m.kind,m.album_id,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
   return message=>{
     const id=message.id?._serialized;
     if(!id)return false;
-    const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string}|undefined;
-    return !saved||saved.kind==='ciphertext'||
+    const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string;album_id:string|null}|undefined;
+    const albumId=albumParentId(message.rawData);
+    return !saved||saved.kind==='ciphertext'||(albumId!==undefined&&albumId!==saved.album_id)||
       ((message.type==='image'||message.type==='document')&&!saved.attachment);
   };
 }

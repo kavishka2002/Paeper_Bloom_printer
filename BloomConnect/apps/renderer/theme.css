@@ -176,12 +176,17 @@ tbody tr:hover {background:var(--soft)}
 .tabs button {padding:5px 8px;border-radius:7px;border:1px solid var(--line);font-size:11px;color:var(--muted);background:var(--surface)}
 .tabs button[aria-pressed="true"] {background:var(--soft);color:var(--accent);border-color:var(--focus);font-weight:700}
 .filter-bar select,.filter-bar input,.field-search {width:auto;min-width:0;max-width:100%}
-.inbox-layout {min-height:415px;height:max(415px,calc(100vh - 174px))}
+.workspace>main[data-page="WhatsApp"] {display:flex;flex:1;min-height:0;max-width:none;padding:8px}
+main[data-page="WhatsApp"]>.page-heading,
+main[data-page="WhatsApp"]+.app-footer {display:none}
+main[data-page="WhatsApp"]>.page-surface,
+.whatsapp-inbox {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
+.whatsapp-inbox {gap:6px;padding:0}
+.inbox-layout {flex:1;min-height:0}
 .whatsapp-inbox .inbox-connection {padding:4px 8px;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}
 .inbox-connection>div {display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
 .inbox-connection>div small {color:var(--muted)}
 .inbox-connection .button {min-height:27px;padding:3px 8px;font-size:11px}
-.whatsapp-inbox[data-connected="true"] .inbox-layout {height:max(415px,calc(100vh - 130px))}
 .conversation-list {max-height:none;min-height:0;scrollbar-width:thin}
 .conversation-list>.padded {position:sticky;top:0;z-index:1;background:var(--surface);padding:11px;border-bottom:1px solid var(--line);gap:7px}
 .conversation {padding:8px 10px;gap:8px;border-top:0;border-bottom:1px solid var(--line)}
@@ -366,7 +371,7 @@ tbody tr:hover {background:var(--soft)}
 .queue-order-table :is(th,td):last-child {width:36%;min-width:230px}
 .print-job-card .panel-head {margin-bottom:0}
 .report-metrics {grid-template-columns:repeat(auto-fit,minmax(135px,1fr))}
-.chat-details-toggle {margin-left:auto;flex:none}
+.chat-title-actions {margin-left:auto;justify-content:flex-end}
 .table-wrap .text-button>.avatar {display:inline-grid;vertical-align:middle;margin-right:6px}
 @media(max-width:1050px){.studio-workspace{grid-template-columns:minmax(105px,.65fr) minmax(175px,1fr) minmax(215px,1fr);gap:9px}.studio-workspace>.panel{padding:10px}}
 .document-grid {grid-template-columns:repeat(auto-fill,minmax(151px,1fr))}
@@ -556,3 +561,13 @@ dialog[aria-label="PDF Print Preview"][open] {animation:quick-pdf-enter 180ms ea
 .studio-photo-result img {background-color:#fff;background-image:conic-gradient(#d6dbe3 25%,#fff 0 50%,#d6dbe3 0 75%,#fff 0);background-size:18px 18px}
 .studio-sign-pad {width:100%;height:auto;touch-action:none;background:white;border:1px solid var(--line);border-radius:6px}
 @media(max-width:1000px){.studio-pdf-layout {grid-template-columns:minmax(90px,120px) minmax(0,1fr)}.studio-pdf-layout> :last-child {grid-column:1/-1}}
+
+.chat-date,.chat-unread-divider {align-self:center;flex:none;font-size:.75rem;font-weight:700}
+.chat-date {padding:4px 12px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--muted)}
+.chat-unread-divider {width:100%;padding:5px;text-align:center;border-block:1px solid var(--line);color:var(--green);background:var(--green-tint)}
+.conversation[data-unread="true"],.bubble[data-unread="true"] {background:var(--green-tint)}
+.conversation[data-unread="true"] strong {color:var(--green)}
+.chat-photo-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:8px;width:min(410px,52vw)}
+.chat-photo-grid .chat-message-content {min-width:0;padding:6px;border:1px solid var(--line);border-radius:8px}
+.chat-photo-grid .chat-photo-thumbnail {width:100%}
+.chat-photo-grid .chat-photo-thumbnail .file-thumbnail {width:100%;height:110px;object-fit:cover}
