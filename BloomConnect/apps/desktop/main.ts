@@ -299,7 +299,12 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
   async function submitBatch(printWindow:ReturnType<typeof startPrintWindow>,pass:Input<'print'>,reverse:boolean,rotate:boolean,batchOffset?:number){
     const renderInput=spoolCopies>1?{...pass,copies:1,fileCopies:{}}:pass;
     const {win}=printWindow;
-    await printWindow.prepare({input:renderInput,files,testDuplex:test,batchOffset,driverCopies:spoolCopies,fastStart});
+    try{
+      await printWindow.prepare({input:renderInput,files,testDuplex:test,batchOffset,driverCopies:spoolCopies,fastStart});
+    }catch(error){
+      if(attempted||files.length<2)throw error;
+      throw new Error('Print group preparation failed: '+(error instanceof Error?error.message:String(error)));
+    }
     if(reverse||rotate)await win.webContents.executeJavaScript(`{
       const sheets=[...document.querySelectorAll('.sheet')];
       if(${reverse})sheets[0].parentElement.append(...sheets.reverse());

@@ -22,6 +22,9 @@ const defaults:BatchPdfFile={paper:'A4',copies:1,nup:1,colour:false,landscape:fa
 const settingsFor=(printer:string,file:BatchPdfFile)=>normalizedSettings({
  rotation:0,fit:'contain',layout:'single',adaptiveRenderDpi:file.renderDpi===undefined,...file,printer
 });
+function printError(error:unknown){
+ return (error instanceof Error?error.message:String(error)).replace(/^Error invoking remote method 'bloom:call':\s*(?:Error:\s*)?/,'');
+}
 
 export type BatchPdfEditor={id:string;settings:ReturnType<typeof settingsFor>;apply:(settings:ReturnType<typeof settingsFor>)=>void};
 export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEditor,renderBill}:{initialFile?:string;initialFiles?:string[];onSubmitted?:(id:string)=>void;renderEditor:(editor:BatchPdfEditor)=>ReactNode;renderBill:(id:string,onClose:()=>void)=>ReactNode}){
@@ -159,7 +162,9 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
   submitting.current=true;
   setBusy(true);setNotice('');
   let submitted=0;
+  let processed=0;
   let sending='';
+  const failures:{files:string[];reason:string}[]=[];
   try{
    const settings=Object.fromEntries(selected.map(id=>[id,batchPdfFileSchema.parse(settingsFor(printer,fileSettings[id]??defaults))]));
    let id=orderId;
@@ -185,12 +190,12 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
      groups.push([file]);sidesInGroup=output.length;pixelsInGroup=pixels;lastKey=output.length?key:'';
     }
    }
-   // For larger batches, submit the first PDF before preparing a group of PDFs.
-   if(!exporting&&groups[0]?.length>1)groups.unshift(groups[0].splice(0,1));
-   for(const group of groups){
+   for(let index=0;index<groups.length;index++){
+    const group=groups[index];
     const [file]=group;
     sending=files.find(item=>item.id===file)?.name??file;
-    const progress=group.length===1?String(submitted+1):(submitted+1)+'–'+(submitted+group.length);
+    const progress=group.length===1?String(processed+1):(processed+1)+'–'+(processed+group.length);
+    processed+=group.length;
     setNotice((exporting?'Preparing PDF ':'Preparing and sending PDF ')+progress+' of '+pendingFiles.length+' · '+sending);
     const request={id,...settingsFor(printer,settings[file]),fileSelection:group};
     if(exporting){
@@ -200,15 +205,31 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
      }
      setExports(previous=>[...previous,file]);
     }else{
-     await window.bloom.call('print',{...request,skipAutoMessages,fastStart:submitted===0&&pendingFiles.length>1});
+     try{
+      await window.bloom.call('print',{...request,skipAutoMessages});
+     }catch(e){
+      const reason=printError(e);
+      if(reason.startsWith('Use Save as PDF for the Microsoft Print to PDF device.'))throw e;
+      if(group.length>1&&reason.startsWith('Print group preparation failed: ')){
+       groups.splice(index,1,...group.map(file=>[file]));
+       index--;
+       processed-=group.length;
+       continue;
+      }
+      failures.push({files:group,reason});
+      continue;
+     }
      setSubmissions(previous=>[...previous,...group]);
      if(onSubmitted)group.forEach(onSubmitted);
     }
     submitted+=group.length;
    }
-   setNotice(submitted+(exporting?' PDFs saved under order ':' PDFs sent to the print queue under order ')+id+'.');
+   const summary=submitted+(exporting?' PDFs saved under order ':' PDFs sent to the print queue under order ')+id+'.';
+   setNotice([summary,...failures.map(({files:ids,reason})=>
+    ids.map(file=>files.find(item=>item.id===file)?.name??file).join(', ')+' — '+reason
+   )].join('\n'));
   }catch(e){
-   const reason=(e instanceof Error?e.message:String(e)).replace(/^Error invoking remote method 'bloom:call':\s*(?:Error:\s*)?/,'');
+   const reason=printError(e);
    if(reason.startsWith('Use Save as PDF for the Microsoft Print to PDF device.')){
     setPdfDrivers(previous=>previous.includes(printer)?previous:[...previous,printer]);
    }
@@ -319,7 +340,7 @@ export function BatchPdfStudio({initialFile,initialFiles,onSubmitted,renderEdito
    {!printerProblem&&virtualPrinter&&!pdfDestination&&<small id={printerStatusId}>This destination receives the prepared pages in order. Choose a physical printer for paper output.</small>}
    <PrintEstimate subtotal={quote?.finalTotal} total={savedOrder?.total??(problem?undefined:estimatedTotal)} label={orderId?'Order total':'Combined bill'}
     adjustments={savedOrder?.printSettings?.orderAdjustments} editable={!orderId?{charge,discount,setCharge,setDiscount,disabled:busy}:undefined}/>
-   {notice&&<p role="status">{notice}</p>}
+   {notice&&<p role="status" style={{whiteSpace:'pre-line'}}>{notice}</p>}
    {!pdfDestination&&owner&&<SkipAutoMessages value={skipAutoMessages} change={setSkipAutoMessages} disabled={busy||editorOpen}/>}
    <PrinterPropertiesButton printer={printer} disabled={busy||editorOpen}/>
    <Button disabled={!canPrint} aria-busy={busy} aria-describedby={printerProblem||pdfDestination||virtualPrinter?printerStatusId:undefined} onClick={()=>void submit()}><Printer size={17}/>{pdfDestination?'Save PDF':orderId&&remaining.length&&remaining.length<selected.length?'Print remaining PDFs':'Print Now'}</Button>
