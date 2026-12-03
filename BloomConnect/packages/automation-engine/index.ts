@@ -180,6 +180,7 @@ function createOrder(input:Input<'order'>){
   if(batch&&(!input.calculations||Object.keys(batch).length!==input.files.length||input.files.some(id=>!Object.hasOwn(batch,id))))throw new Error('Provide print settings and calculations for every PDF in the batch.');
   for(const id of input.files){const a=row<Attachment>('SELECT * FROM attachments WHERE id=?',id);if(!a||a.status!=='Ready'||a.customer_id!==input.customer)throw new Error('Select ready files belonging to the same customer.');if(batch&&a.mime!=='application/pdf')throw new Error('Select only PDFs for a PDF batch.')}
   let photoSnapshot:unknown;
+  let subtotal=input.price*input.copies;
   const photoOptions=input.printSettings;
   if(photoOptions&&Object.keys(photoOptions.photoItems??{}).length){
     const ids=Object.keys(photoOptions.photoItems!);
@@ -187,10 +188,12 @@ function createOrder(input:Input<'order'>){
     const documents=ids.map(id=>{const a=row<Attachment>('SELECT * FROM attachments WHERE id=?',id)!;return {id,mime:a.mime,pages:[{widthMm:1,heightMm:1,blank:false,ink:'colour',coverage:1}]} as DocumentInfo});
     const plan=planPhotos(photoOptions,documents),shop=store.setting<Input<'setup'>>('shop');
     if(!shop)throw new Error('Configure shop photo pricing first.');
-    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],photoOptions)?.policy,shop,photoOptions.duplex,isNamedPrintProduct(photoOptions));
+    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],photoOptions)?.policy,shop,photoOptions.duplex,isNamedPrintProduct(photoOptions),photoOptions.paper);
     const quote=quotePhotos(plan,policy),photoTotal=quote.total;
     photoSnapshot={sides:plan.sides,photoCount:plan.photoCount,physicalSheets:quote.physicalSheets,quote,rate:shop.photo,total:photoTotal,created:now()};
-    if(ids.length===input.files.length&&!input.calculations&&input.price*input.copies!==photoTotal)throw new Error('Photo price changed. Refresh the layout and configured shop rate before saving.');
+    // Photo Studio quotes all layout copies and any companion PDFs together.
+    subtotal=input.price;
+    if(ids.length===input.files.length&&!input.calculations&&subtotal!==photoTotal)throw new Error('Photo price changed. Refresh the layout and configured shop rate before saving.');
   }
   const prefix='BC-'+new Intl.DateTimeFormat('en',{year:'numeric',timeZone:'Asia/Colombo'}).format(new Date())+'-';
   const number=(row<{n:number}>('SELECT MAX(CAST(substr(id,9) AS INTEGER)) AS n FROM print_jobs WHERE id LIKE ?',prefix+'%')?.n??0)+1;
@@ -212,7 +215,7 @@ function createOrder(input:Input<'order'>){
   }
   const estimate=calculations?calculateBulk(calculations.map(item=>({...item,customer:input.customer}))):undefined;
   if(estimate?.needsConfirmation)throw new Error('Confirm uncertain colour pages before creating the order.');
-  const total=(estimate?.finalTotal??input.price*input.copies)+input.charge-input.discount;
+  const total=(estimate?.finalTotal??subtotal)+input.charge-input.discount;
   if(total<0||!Number.isSafeInteger(total))throw new Error('Check the price and discount.');
   run('INSERT INTO print_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)',id,input.customer,'New',input.copies,input.paper,+input.colour,total,now());
   for(const file of input.files)run('INSERT INTO print_job_files VALUES (?,?)',id,file);
@@ -1037,7 +1040,7 @@ const handlers:HandlerMap={
     for(const file of files)run('INSERT OR IGNORE INTO print_job_files VALUES (?,?)',id,file);
     run('INSERT INTO print_order_config VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET settings=excluded.settings',id,JSON.stringify(printSettings));
     run('UPDATE print_jobs SET total=?,paper=?,colour=?,copies=? WHERE id=?',total,printSettings.paper,+printSettings.colour,printSettings.copies,id);
-    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],printSettings)?.policy,shop,printSettings.duplex,isNamedPrintProduct(printSettings));
+    const {policy}=effectivePhotoPricing(findPhotoPricing(store.setting<Input<'savePricingRule'>[]>('printPricingRules')??[],printSettings)?.policy,shop,printSettings.duplex,isNamedPrintProduct(printSettings),printSettings.paper);
     const quote=quotePhotos(plan,policy);
     store.save('photoLayout:'+id,{sides:plan.sides,photoCount:plan.photoCount,physicalSheets:quote.physicalSheets,quote,rate:shop.photo,total:quote.total,created:now()});
     store.audit('Photo order updated',id+' - '+reason+' - total '+previous.total+' to '+total);

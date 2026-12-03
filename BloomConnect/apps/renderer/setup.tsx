@@ -166,7 +166,7 @@ function ProductRateForm({product,rules,reload}:{product:PrintProduct;rules:Pric
  const [dirty,setDirty]=useState(false),[busy,setBusy]=useState(false);
  const shop=data.settings!;
  const fallbackPolicy=(duplex:'simplex'|'auto')=>product.method==='photo'
-  ?effectivePhotoPricing(undefined,shop,duplex).policy:documentPricing(shop,duplex,'sheet',product.paper);
+  ?effectivePhotoPricing(undefined,shop,duplex,false,product.paper).policy:documentPricing(shop,duplex,'sheet',product.paper);
  const one=fallbackPolicy('simplex'),two=fallbackPolicy('auto');
  const fallback={mono:one.mono,colour:one.colour,duplexMono:two.mono,duplexColour:two.colour};
  async function save(){

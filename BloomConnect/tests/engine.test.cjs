@@ -800,8 +800,13 @@ test('bulk photo settings, mixed PDF/photo order and reprint snapshots preserve 
   await assert.rejects(engine.call('order',{...pricedPhotos,price:5550}),/Photo price changed/);
   const duplexOrder=await engine.call('order',pricedPhotos);
   assert.equal((await engine.call('snapshot',null)).jobs.find(j=>j.id===duplexOrder).total,4350);
-  const mixedOptions={...options,pdfSettings:{copies:1,nup:1,duplex:'simplex',colour:false}};
-  const id=await engine.call('order',{customer,files:files.map(f=>f.id),copies:1,paper:'A4',colour:true,price:15000,discount:0,charge:0,printSettings:mixedOptions});
+  const repeatedPhotos={...pricedPhotos,copies:2,price:8550,charge:300,discount:100,printSettings:{...pricedPhotos.printSettings,copies:2}};
+  await assert.rejects(engine.call('order',{...repeatedPhotos,price:4350}),/Photo price changed/);
+  const repeatedOrder=await engine.call('order',repeatedPhotos);
+  assert.equal((await engine.call('snapshot',null)).jobs.find(j=>j.id===repeatedOrder).total,8750);
+  const mixedOptions={...options,copies:2,pdfSettings:{copies:1,nup:1,duplex:'simplex',colour:false}};
+  const id=await engine.call('order',{customer,files:files.map(f=>f.id),copies:2,paper:'A4',colour:true,price:21000,discount:0,charge:0,printSettings:mixedOptions});
+  assert.equal((await engine.call('snapshot',null)).jobs.find(j=>j.id===id).total,21000);
   await assert.rejects(engine.call('order',{customer:null,files:files.map(f=>f.id),copies:1,paper:'A4',colour:true,price:15000,discount:0,charge:0,printSettings:options}),/same customer/);
   await assert.rejects(engine.call('order',{customer,files:photos.map(f=>f.id),copies:1,paper:'A4',colour:true,price:9999,discount:0,charge:0,printSettings:{...options,photoBatch:true}}),/Photo price changed/);
   await engine.call('payment',{id,amount:1000,method:'Cash'});

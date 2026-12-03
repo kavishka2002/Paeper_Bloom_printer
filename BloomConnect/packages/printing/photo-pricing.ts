@@ -16,8 +16,8 @@ export function isNamedPrintProduct(settings:Pick<PrintSettingsInput,'paper'|'ph
 }
 export function effectivePhotoPricing(
  configured:PricingPolicy|undefined,
- shop:{photo:number;mono:number;colour:number;duplexMono?:number;duplexColour?:number},
- duplex:PrintSettingsInput['duplex'],acceptZero=false
+ shop:Parameters<typeof documentPricing>[0]&{photo:number},
+ duplex:PrintSettingsInput['duplex'],acceptZero=false,paper?:PrintSettingsInput['paper']
 ):{policy:PricingPolicy;source:'photo rule'|'shop photo rate'|'shop print rates'}{
  const policy=configured&&pricingSchema.parse(configured);
  if(policy&&(acceptZero||policy.override||[policy.mono,policy.colour,policy.paperPerSheet,policy.setup,policy.finishing,policy.minimum,
@@ -25,7 +25,7 @@ export function effectivePhotoPricing(
   return {policy,source:'photo rule'};
  }
  if(shop.photo>0)return {policy:{basis:'sheet',mono:shop.photo,colour:shop.photo},source:'shop photo rate'};
- return {policy:documentPricing(shop,duplex,'sheet'),source:'shop print rates'};
+ return {policy:documentPricing(shop,duplex,'sheet',paper),source:'shop print rates'};
 }
 export function quotePhotos(plan:DocumentPlan,raw:PricingPolicy){
  const policy=pricingSchema.parse(raw);

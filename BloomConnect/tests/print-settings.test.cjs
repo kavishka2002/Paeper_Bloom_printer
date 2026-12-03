@@ -257,6 +257,10 @@ test('an empty photo rate falls back to configured physical-sheet rates',()=>{
  assert.equal(source,'shop print rates');
  assert.equal(quotePhotos(plan,policy).total,4500);
  assert.equal(effectivePhotoPricing({...empty,colour:7000},shop,'shortEdge').policy.colour,7000);
+ const sizedShop={...shop,paperRates:{A4:{mono:1200,colour:3400},A3:{mono:2400,colour:6800,duplexColour:9000}}};
+ assert.deepEqual(effectivePhotoPricing(empty,sizedShop,'simplex',false,'A4').policy,{basis:'sheet',mono:1200,colour:3400});
+ assert.deepEqual(effectivePhotoPricing(empty,sizedShop,'simplex',false,'A3').policy,{basis:'sheet',mono:2400,colour:6800});
+ assert.equal(effectivePhotoPricing(empty,sizedShop,'shortEdge',false,'A3').policy.colour,9000);
 });
 test('bulk photos: 1, 10, 20 inputs retain every requested copy without overlap',()=>{
  for(const count of [1,10,20]){
