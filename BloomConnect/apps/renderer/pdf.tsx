@@ -1,3 +1,4 @@
+import {ChevronLeft,ChevronRight,ZoomIn,ZoomOut,Scan} from 'lucide-react';
 import {enhancePixels,sharpenPixels} from '../../packages/printing/image-processing';
 import {cleanDocument} from '../../packages/printing/scan-image';
 import {scanPresets} from '../../packages/shared/scan';
@@ -14,7 +15,7 @@ import type {FileReference,Input} from '../../packages/shared/contracts';
 GlobalWorkerOptions.workerSrc=worker;
 
 type PrintData={input:Input<'print'>;files:{id:string}[];testDuplex?:boolean;batchOffset?:number;driverCopies?:number;fastStart?:boolean};
-declare global{interface Window{printView:{load:()=>Promise<PrintData>;done:(error:string)=>void}}}
+declare global{interface Window{printView:{preparing?:(file:string)=>void;load:()=>Promise<PrintData>;done:(error:string)=>void}}}
 export function openPdf(bytes:Uint8Array,password?:string){
   return pdf(bytes,{password});
 }
@@ -101,17 +102,26 @@ export function inspectDocument(id:string,analyse=true,source?:Source):Promise<D
     try{
       const doc=source?.doc??await task!.promise;if(doc.numPages>1000)throw new Error('Inspect at most 1000 pages in one document. Split a larger document first.');
       const pages:DocumentInfo['pages']=[];
-      for(let number=1;number<=doc.numPages;number++){
-        const page=await doc.getPage(number),natural=page.getViewport({scale:1});
+      // Fetch page geometry in small windows. Overlap two thumbnails only for preopened print sources.
+      const stride=analyse?(source?.doc?2:1):16;
+      for(let number=1;number<=doc.numPages;number+=stride){
+       const batch=await Promise.all(Array.from({length:Math.min(stride,doc.numPages-number+1)},(_,i)=>doc.getPage(number+i)));
+       const results=await Promise.all(batch.map(async page=>{
+        const natural=page.getViewport({scale:1});
         const dimensions={widthMm:natural.width*25.4/72,heightMm:natural.height*25.4/72};
         if(analyse){
           const viewport=page.getViewport({scale:192/Math.max(natural.width,natural.height)}),canvas=document.createElement('canvas');
           canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);
           await page.render({canvas,viewport}).promise;
-          pages.push({...dimensions,...analysePixels(canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height).data)});
+          const result={...dimensions,...analysePixels(canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height).data)};
           canvas.width=0;canvas.height=0;
-        }else pages.push({...dimensions,blank:false,ink:'mono',coverage:0});
+          page.cleanup();
+          return result;
+        }
         page.cleanup();
+        return {...dimensions,blank:false,ink:'mono' as const,coverage:0};
+       }));
+       pages.push(...results);
       }
       return {id,mime:file.mime,pages};
     }finally{await task?.destroy()}
@@ -308,7 +318,7 @@ export function ImposedPreview({id,input,photoIds,lockPhotoAspect,onPhotoMove}:{
     width:outline.width*target.offsetWidth/sheet.width,
     height:outline.height*target.offsetHeight/sheet.height
   }:undefined;
-  return <div className="preview">{!loading&&!error&&sheet&&<small>{input.paper} / {Math.round(sheet.width*10)/10} x {Math.round(sheet.height*10)/10} mm / {sheet.width>sheet.height?'Landscape':'Portrait'}{sheet.ink==='blank'?' / Blank side':''}</small>}
+  return <div className="preview sheet-viewer">{!loading&&!error&&sheet&&<small>{input.paper} / {Math.round(sheet.width*10)/10} x {Math.round(sheet.height*10)/10} mm / {sheet.width>sheet.height?'Landscape':'Portrait'}{sheet.ink==='blank'?' / Blank side':''}</small>}
   {onPhotoMove&&<small>Drag a photo to move it. Drag any corner to resize it.</small>}
   {loading&&<p role="status">Rendering final sheet...</p>}{error&&<p role="alert">{error}</p>}
   <div className="preview-stage photo-frame-stage"><canvas ref={ref} data-editable={!!onPhotoMove}
@@ -334,7 +344,7 @@ export function ImposedPreview({id,input,photoIds,lockPhotoAspect,onPhotoMove}:{
   {duplex&&<div className="preview-controls duplex-preview"><small>{landscape?'Landscape':'Portrait'} · {edge==='long'?'Long edge':'Short edge'} · {horizontal?'Flip top to bottom':'Flip left to right'}</small>
    <button type="button" disabled={loading||(side^1)>=total} onClick={()=>{setSelection(undefined);setSide(side^1)}}>Flip to {side%2===0?'back':'front'}</button></div>}</div>;
 }
-export function DocumentThumbnail({id}:{id:string}){
+export function DocumentThumbnail({id,detail=false}:{id:string;detail?:boolean}){
   const ref=useRef<HTMLCanvasElement>(null),[visible,setVisible]=useState(false),[loaded,setLoaded]=useState(false);
   useEffect(()=>{
     const canvas=ref.current;if(!canvas)return;
@@ -349,17 +359,17 @@ export function DocumentThumbnail({id}:{id:string}){
       if(!active)return;
       if(file.mime==='application/pdf'){
         const task=pdf(file);
-        try{const doc=await task.promise;if(active)await canvasPage(doc,1,canvas,.38)}finally{await task.destroy()}
+        try{const doc=await task.promise;if(active)await canvasPage(doc,1,canvas,detail?.75:.38)}finally{await task.destroy()}
       }else{
         const source=await photoImage(id,file);if(!active)return;
-        const scale=Math.min(1,200/Math.max(source.width,source.height));
+        const scale=Math.min(1,(detail?680:200)/Math.max(source.width,source.height));
         canvas.width=Math.max(1,source.width*scale);canvas.height=Math.max(1,source.height*scale);
         canvas.getContext('2d')?.drawImage(source,0,0,canvas.width,canvas.height);
       }
       if(active)setLoaded(true);
     }).catch(()=>{});
     return ()=>{active=false};
-  },[id,visible]);
+  },[id,visible,detail]);
   return <canvas ref={ref} className="file-thumbnail" aria-hidden="true" data-loaded={loaded}/>;
 }
 export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=>void}){
@@ -395,9 +405,9 @@ export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=
     const abort=new AbortController(),target=canvas.current!;
     setLoading(true);setError('');
     void (async()=>{
-      if(source.document)await canvasPage(source.document,Math.min(page,source.document.numPages),target,1.35,abort.signal);
+      if(source.document)await canvasPage(source.document,Math.min(page,source.document.numPages),target,1.9,abort.signal);
       else if(source.image){
-        const img=source.image,scale=Math.min(1,1100/Math.max(img.width,img.height));
+        const img=source.image,scale=Math.min(1,1800/Math.max(img.width,img.height));
         target.width=img.width*scale;target.height=img.height*scale;
         target.getContext('2d')!.drawImage(img,0,0,target.width,target.height);
       }
@@ -405,13 +415,28 @@ export function DocumentPreview({id,onCount}:{id:string;onCount?:(count:number)=
       .finally(()=>{if(!abort.signal.aborted)setLoading(false)});
     return ()=>abort.abort();
   },[source,id,page]);
-  return <div className="preview">{loading&&<div className="skeleton" role="status" aria-label="Rendering preview"/>}{error&&<p role="alert">{error}</p>}
+  return <div className="preview document-viewer">{loading&&<div className="skeleton" role="status" aria-label="Rendering preview"/>}{error&&<p role="alert">{error}</p>}
    <div className="preview-stage"><canvas ref={canvas} hidden={!!error||loading} style={zoom===100?undefined:{width:zoom+'%',maxWidth:'none',maxHeight:'none',height:'auto'}}/></div>
-   <div className="preview-controls">{count>1&&<><button disabled={page===1} onClick={()=>setPage(page-1)}>Previous</button><span>{page} / {count}</span><button disabled={page>=count} onClick={()=>setPage(page+1)}>Next</button></>}
-   <select aria-label="Preview zoom" value={zoom} onChange={e=>setZoom(Number(e.target.value))}><option value={75}>75%</option><option value={100}>Fit</option><option value={125}>125%</option><option value={150}>150%</option><option value={200}>200%</option></select></div></div>;
+   <div className="preview-controls document-toolbar">
+    {count>1&&<div className="page-stepper">
+     <button type="button" aria-label="Previous" disabled={page===1} onClick={()=>setPage(page-1)}><ChevronLeft size={17}/></button>
+     <span>Page {page} / {count}</span>
+     <button type="button" aria-label="Next" disabled={page>=count} onClick={()=>setPage(page+1)}><ChevronRight size={17}/></button>
+    </div>}
+    <button type="button" aria-label="Zoom out" disabled={zoom<=75} onClick={()=>setZoom(zoom-25)}><ZoomOut size={16}/></button>
+    <select aria-label="Preview zoom" value={zoom} onChange={e=>setZoom(Number(e.target.value))}>{[75,100,125,150,175,200,225,250].map(z=><option key={z} value={z}>{z===100?'Fit':z+'%'}</option>)}</select>
+    <button type="button" aria-label="Zoom in" disabled={zoom>=250} onClick={()=>setZoom(zoom+25)}><ZoomIn size={16}/></button>
+    <button type="button" aria-label="Fit to view" title="Fit to view" onClick={()=>setZoom(100)}><Scan size={16}/></button>
+   </div></div>;
+}
+// Each hidden print window belongs to one submission, including its later sheet batches.
+const printSources=new Map<string,Source>();
+async function releasePrintSources(){
+  const open=[...printSources.values()];
+  printSources.clear();
+  await Promise.allSettled(open.map(source=>source.close()));
 }
 export async function preparePrint(){
-  let inspectedSource:Source|undefined;
   try{
     const {input,files,testDuplex,batchOffset,driverCopies,fastStart}=await window.printView.load();
     const options=normalizedSettings(input),root=document.getElementById('root')!;
@@ -462,13 +487,23 @@ export async function preparePrint(){
       all.push({file:photoFiles[0],info:infos[0],plan,sides:plannedOutput(plan)});
     }
     const documents=files.filter(file=>!options.photoBatch&&!options.photoItems[file.id]);
-    for(const file of documents){
-      // Retain one source so the first document can reuse its loaded worker or image.
-      const source=file===documents[0]?await openSource(file.id,true):undefined;
-      if(source)inspectedSource=source;
-      const info=await inspectDocument(file.id,needsPixelAnalysis(options),source),plan=planDocument({...options,copies:options.fileCopies[file.id]??options.copies},info);
+    const inspectForPrint=async(file:{id:string},index:number)=>{
+      let source=printSources.get(file.id);
+      if(!source&&index<3&&!batchOffset){
+        source=await openSource(file.id,true);
+        printSources.set(file.id,source);
+      }
+      const info=await inspectDocument(file.id,needsPixelAnalysis(options),source);
+      const plan=planDocument({...options,copies:options.fileCopies[file.id]??options.copies},info);
       if(plan.needsConfirmation)throw new Error('Confirm uncertain colour analysis before printing.');
-      all.push({file,info,plan,sides:plannedOutput(plan)});
+      return {file,info,plan,sides:plannedOutput(plan)};
+    };
+    for(let i=0;i<documents.length;i+=3){
+      const batch=await Promise.allSettled(documents.slice(i,i+3).map((file,n)=>inspectForPrint(file,i+n)));
+      for(const item of batch){
+        if(item.status==='rejected')throw item.reason;
+        all.push(item.value);
+      }
     }
     if(!all.length)throw new Error('No printable files.');
     const sideDimensions=()=>all.flatMap(item=>item.sides).map(side=>[side.width,side.height] as const);
@@ -485,7 +520,7 @@ export async function preparePrint(){
         dimensions=sideDimensions();
         softwareCopies=true;
       }
-      const end=printSubmissionBatchEnd(dimensions,batchOffset,options.renderDpi,paired,fastStart);
+      const end=printSubmissionBatchEnd(dimensions,batchOffset,options.renderDpi,paired,fastStart&&dimensions.length>4);
       if(end<=batchOffset)throw new Error('No remaining sides in this print batch.');
       if(end<dimensions.length)nextBatchOffset=end;
       dimensions=dimensions.slice(batchOffset,end);
@@ -502,9 +537,9 @@ export async function preparePrint(){
     const sheets=document.createDocumentFragment();
     for(const item of all){
       if(!item.sides.length)continue;
+      if(documents.length>1)window.printView.preparing?.(item.file.id);
       const source=item.plan.settings.photoBatch||item.sides.some(side=>side.placements.some(p=>p.file))?undefined:
-        item.file===documents[0]&&inspectedSource?inspectedSource:await openSource(item.file.id,true);
-      if(source&&source===inspectedSource)inspectedSource=undefined;
+        printSources.get(item.file.id)??await openSource(item.file.id,true);
       const plan={...item.plan,settings:{...item.plan.settings,renderDpi}};
       // The copy planner repeats the same side objects in submission order.
       const renderedSides=new Map<PlannedSide,HTMLCanvasElement>();
@@ -523,16 +558,19 @@ export async function preparePrint(){
           }
           sheet.append(canvas);sheets.append(sheet);faces.push(side.back);hasColour||=side.ink==='colour';
         }
-      }finally{await source?.close()}
+      }finally{
+        if(source&&(!nextBatchOffset||documents.length!==1)){
+          printSources.delete(item.file.id);
+          await source.close();
+        }
+      }
     }
     root.append(sheets);
-    const preparedSource=inspectedSource;
-    inspectedSource=undefined;
-    await preparedSource?.close();
+    if(!nextBatchOffset)await releasePrintSources();
     Object.assign(window,{__printManifest:{widthMm:width,heightMm:height,faces,hasColour,sides:dimensions.length,renderDpi,nextBatchOffset,softwareCopies,requestedDpi:options.adaptiveRenderDpi?undefined:options.renderDpi}});
     window.printView.done('');
   }catch(error){
-    await inspectedSource?.close().catch(()=>{});
+    await releasePrintSources();
     window.printView.done(error instanceof Error?error.message:'Could not prepare print layout.');
   }
 }

@@ -1,9 +1,10 @@
+import {Snowfall} from './snowfall';
 import {isVirtualPrinter} from '../../packages/printing/capabilities';
-import {lazy,Suspense,useEffect,useRef,useState,type ReactNode} from 'react';
+import {lazy,Suspense,useEffect,useState,type ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {createPortal} from 'react-dom';
 import {QueryClient,QueryClientProvider,useQuery} from '@tanstack/react-query';
-import {AlertCircle,Bell,Check,ChevronRight,MessageCircle,Moon,Printer,Search,Sun,X} from 'lucide-react';
+import {AlertCircle,Bell,Check,ChevronRight,MessageCircle,Printer,Search,X} from 'lucide-react';
 import {ctx,Button,Panel,match} from './context';
 import {Setup,Settings,ConnectionPage,BackupPage} from './setup';
 import {InboxView,Customers,Documents} from './records';
@@ -27,20 +28,17 @@ function App(){
  const s=useWorkspace(),[notice,setNotice]=useState<{text:string;error:boolean}>(),[menu,setMenu]=useState(''),[busy,setBusy]=useState(0);
  const [collapsed,setCollapsed]=useState(()=>localStorage.getItem('sidebar')==='collapsed');
  const snapshot=useQuery({queryKey:['data'],queryFn:()=>window.bloom.call('snapshot',null),refetchInterval:30000});
- const openedWhatsApp=useRef(false);
- const whatsAppAvailable=snapshot.data?.connection.mode==='web'&&(snapshot.data.connection.status==='Connected'||snapshot.data.messages.length>0);
+
+ const printer=useQuery({queryKey:['printers'],queryFn:()=>window.bloom.call('printers',null),refetchInterval:query=>query.state.data?.some(p=>!isVirtualPrinter(p.name)&&!isVirtualPrinter(p.displayName))?25000:8000});
  useEffect(()=>{
-  if(!whatsAppAvailable||openedWhatsApp.current)return;
-  openedWhatsApp.current=true;
-  const workspace=useWorkspace.getState();
-  if(workspace.view==='Dashboard'||workspace.view==='Automation Engine')workspace.set({view:'WhatsApp'});
- },[whatsAppAvailable]);
- const printer=useQuery({queryKey:['printers'],queryFn:()=>window.bloom.call('printers',null),refetchInterval:25000});
+  const detectPrinters=()=>void client.invalidateQueries({queryKey:['printers']});
+  window.addEventListener('focus',detectPrinters);
+  return ()=>window.removeEventListener('focus',detectPrinters);
+ },[]);
  const startupSettled=!!snapshot.data||snapshot.isError;
  useEffect(()=>{if(startupSettled)void window.startupReady?.().catch(()=>{})},[startupSettled]);
  const refresh=()=>client.invalidateQueries({queryKey:['data']});
  useEffect(()=>window.bloom.subscribe(()=>void refresh()),[]);
- useEffect(()=>{document.documentElement.dataset.theme=s.dark?'dark':'light';localStorage.setItem('theme',s.dark?'dark':'light')},[s.dark]);
  useEffect(()=>{localStorage.setItem('sidebar',collapsed?'collapsed':'expanded')},[collapsed]);
  useEffect(()=>{
   const close=(event:KeyboardEvent)=>{if(event.key==='Escape')setMenu('')};
@@ -82,10 +80,9 @@ function App(){
  <div className="top-actions"><button type="button" className="top-status" onClick={()=>go('Automation Engine')} title={'WhatsApp · '+data.connection.status}><MessageCircle size={14}/><i className={connected?'online':''}/><span>{data.connection.status}</span></button>
  <button type="button" className="top-status printer-status" onClick={()=>go('Settings')} title={printerReady?'Printer ready':'Printer setup'}><Printer size={15}/><span>{printerReady?'Printer ready':'Printer setup'}</span></button>
  <select aria-label="Language" value={settings.language} onChange={e=>void run('setup',{...settings,language:e.target.value as 'en'|'si'})}><option value="en">EN</option><option value="si">සිං</option></select>
- <button className="icon-button" type="button" aria-label="Toggle theme" aria-pressed={s.dark} onClick={()=>s.set({dark:!s.dark})}>{s.dark?<Sun size={16}/>:<Moon size={16}/>}</button>
  <div className="menu-anchor"><button className="icon-button" type="button" aria-label="Notifications" aria-expanded={menu==='notifications'} onClick={()=>setMenu(menu==='notifications'?'':'notifications')}><Bell size={16}/>{notifications.length>0&&<i className="notification-dot"/>}</button>{menu==='notifications'&&<div className="dropdown notifications"><h3>Notifications</h3>{notifications.length?notifications.map(a=><p key={a.id}>{a.detail}</p>):<p>No operator notifications</p>}</div>}</div>
  <button type="button" aria-label="Shop profile" className="avatar" onClick={()=>go('Settings')}>{settings.shop[0]}</button></div></header>
  {busy>0&&<div className="busy" role="status" aria-label="Processing"/>}
- <main data-page={s.view}><PageHeader title={title}/><PageSurface page={s.view}>{pages[s.view]}</PageSurface></main><AppFooter/></div>{status}<PdfPrintPopup/></div></ctx.Provider>;
+ <main data-page={s.view}><PageHeader title={title}/><PageSurface page={s.view}>{pages[s.view]}</PageSurface></main><AppFooter/></div><Snowfall/>{status}<PdfPrintPopup/></div></ctx.Provider>;
 }
 createRoot(document.getElementById('root')!).render(<QueryClientProvider client={client}><MotionConfig reducedMotion="user"><LicensedWorkspace><App/></LicensedWorkspace></MotionConfig></QueryClientProvider>);

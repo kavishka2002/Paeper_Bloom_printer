@@ -1,3 +1,4 @@
+import {HolidayGreeting} from './snowfall';
 import {Activity,CheckCircle2,FileText,Images,Inbox,Plus,Printer,ShoppingBag,Users,Wallet} from 'lucide-react';
 import {useData,Button,Panel,Badge,Empty,money,name,stamp,orderStatusLabels} from './context';
 import {ActivityList,colomboDay,RevenueChart,StatCard} from './design';
@@ -34,6 +35,7 @@ export function Dashboard(){
  ] as const;
  return <div className="stack dashboard-page">
   <section className="hero"><div className="hero-brand"><img src={import.meta.env.BASE_URL+'bloomconnect-logo.png'} width={106} height={106} alt="BloomConnect Print and Order Hub"/><div className="hero-copy"><p className="hero-date">{new Intl.DateTimeFormat('en-LK',{timeZone:'Asia/Colombo',dateStyle:'full'}).format(new Date())}</p><h2>Welcome to {data.settings?.shop}.</h2><div className="hero-status"><Badge>{data.connection.status}</Badge><span>{printer?.displayName||printer?.name||'Printer setup required'}</span></div></div></div>
+   <HolidayGreeting/>
   </section>
   <Panel className="stack">
    <h2>Start a task</h2>

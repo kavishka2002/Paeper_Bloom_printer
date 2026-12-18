@@ -2,7 +2,7 @@ import {clip,degrees,endPath,PDFDocument,popGraphicsState,pushGraphicsState,rect
 import {zipSync} from 'fflate';
 import {selectPages} from './layout';
 
-export type StudioMark={kind:'text'|'highlight'|'whiteout'|'rectangle'|'image';text:string;x:number;y:number;size:number;angle:number;opacity:number;image?:Uint8Array};
+export type StudioMark={kind:'text'|'highlight'|'whiteout'|'rectangle'|'image';text:string;x:number;y:number;size:number;angle:number;opacity:number;image?:Uint8Array;signature?:boolean};
 export type StudioCrop={left:number;top:number;right:number;bottom:number};
 export type StudioPage={source:number;page:number;turn:number;marks?:StudioMark[];crop?:StudioCrop};
 export type StudioOutput={name:string;format:'pdf'|'zip'|'jpg'|'png'|'txt'|'docx';bytes:Uint8Array};

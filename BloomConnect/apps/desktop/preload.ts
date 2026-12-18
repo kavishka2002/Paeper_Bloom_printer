@@ -1,7 +1,10 @@
 import {contextBridge,ipcRenderer,webUtils} from 'electron';
 import type {Bridge} from '../../packages/shared/contracts';
 import type {AppUpdates,UpdateStatus} from '../../packages/shared/app-updates';
-const api:Bridge={importDropped:(files,customer)=>ipcRenderer.invoke('bloom:drop-files',files.map(file=>webUtils.getPathForFile(file)),customer),call:(operation,input)=>ipcRenderer.invoke('bloom:call',operation,input),subscribe:listener=>{
+const api:Bridge={onPrintFile:listener=>{
+  const handler=(_event:Electron.IpcRendererEvent,order:string,file:string)=>listener(order,file);
+  ipcRenderer.on('bloom:print-file',handler);return ()=>ipcRenderer.removeListener('bloom:print-file',handler);
+},importDropped:(files,customer)=>ipcRenderer.invoke('bloom:drop-files',files.map(file=>webUtils.getPathForFile(file)),customer),call:(operation,input)=>ipcRenderer.invoke('bloom:call',operation,input),subscribe:listener=>{
   const handler=()=>listener();ipcRenderer.on('bloom:changed',handler);return ()=>ipcRenderer.removeListener('bloom:changed',handler);
 }};
 contextBridge.exposeInMainWorld('bloom',api);
@@ -24,4 +27,4 @@ contextBridge.exposeInMainWorld('offlineLicense',{
   activate:(code:string)=>ipcRenderer.invoke('bloom:license','activate',code),
   importFile:()=>ipcRenderer.invoke('bloom:license','import'),
 });
-contextBridge.exposeInMainWorld('printView',{load:()=>ipcRenderer.invoke('bloom:print-data'),done:(error:string)=>ipcRenderer.send('bloom:print-ready',error)});
+contextBridge.exposeInMainWorld('printView',{preparing:(file:string)=>ipcRenderer.send('bloom:print-file',file),load:()=>ipcRenderer.invoke('bloom:print-data'),done:(error:string)=>ipcRenderer.send('bloom:print-ready',error)});

@@ -1,3 +1,4 @@
+import {explainPrintBlock,printResult} from './print-result';
 import {findDocumentProductRate,printProducts} from '../../packages/printing/print-products';
 import {isAutomaticDuplex,isManualDuplex} from '../../packages/printing/duplex';
 import {useQueryClient} from '@tanstack/react-query';
@@ -9,6 +10,7 @@ import {paperNames} from '../../packages/printing/paper';
 import {BookletWizard,DocumentPricingSettings,DuplexOptions,DuplexTest,PrintEstimate,ProfessionalSettings,SkipAutoMessages} from './print-settings';
 import {normalizedSettings,type PrintSettingsInput} from '../../packages/printing/settings';
 import {packsPhotoCopies,planDocument,selectedPages,type DocumentInfo} from '../../packages/printing/plan';
+import {usePaperPrinter} from './context';
 import {inspectDocument,needsPixelAnalysis} from './pdf';
 import {useEffect,useId,useRef,useState,type FormEvent} from 'react';
 import {BookOpen,Files,FileText,Plus,Printer,ShoppingBag,Wallet} from 'lucide-react';
@@ -101,7 +103,8 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  const [quote,setQuote]=useState(''),[quoteReason,setQuoteReason]=useState(''),[file,setFile]=useState(''),[copies,setCopies]=useState(1);
  const [matchPdfPaper,setMatchPdfPaper]=useState(false);
  const [manualPaper,setPaper]=useState<Input<'print'>['paper']>('A4'),[colour,setColour]=useState(false),[range,setRange]=useState('');
- const [selectedPrinter,setPrinter]=useState(data.settings?.printer||localStorage.getItem('lastDocumentPrinter')||''),[landscape,setLandscape]=useState(false),[selectedDuplex,setDuplex]=useState<Input<'print'>['duplex']>();
+ const {printer,suggested,select:selectPrinter,restore:setPrinter}=usePaperPrinter(data.settings?.printer||'','lastDocumentPrinter');
+ const [landscape,setLandscape]=useState(false),[selectedDuplex,setDuplex]=useState<Input<'print'>['duplex']>();
  const [rotation,setRotation]=useState(0),[fit,setFit]=useState<Input<'print'>['fit']>('contain'),[layout,setLayout]=useState<Input<'print'>['layout']>('single');
  const [nup,setNup]=useState<NonNullable<Input<'print'>['nup']>>(1),[booklet,setBooklet]=useState(false),[binding,setBinding]=useState<'left'|'right'>('left');
  const [marginMm,setMargin]=useState(0),[gapMm,setGap]=useState(0),[borders,setBorders]=useState(false);
@@ -120,12 +123,16 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
   let current=true;setCountError('');
   void (async()=>{
    const values:Record<string,number>={},metadata:Record<string,DocumentInfo>={};
-   // Bound PDF decoding and IPC memory: load metadata in sequence, releasing each worker.
-   for(const item of files){
-    if(item.status!=='Ready')throw new Error(item.name+' is not downloaded yet.');
-    if(!current)return;
-    metadata[item.id]=await inspectDocument(item.id,analyse);values[item.id]=metadata[item.id].pages.length;
-   }
+   // Inspect files concurrently without creating a worker for every document at once.
+   let next=0;
+   const inspect=async()=>{
+    while(current&&next<files.length){
+     const item=files[next++];
+     if(item.status!=='Ready')throw new Error(item.name+' is not downloaded yet.');
+     metadata[item.id]=await inspectDocument(item.id,analyse);values[item.id]=metadata[item.id].pages.length;
+    }
+   };
+   await Promise.all(Array.from({length:Math.min(3,files.length)},inspect));
    if(current){setCounts(values);setInspection({infos:metadata,analysed:analyse})}
   })().catch(e=>{if(current){setCounts({});setCountError(e.message??String(e))}});
   return()=>{current=false};
@@ -152,11 +159,11 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
    if(!current)return;
    setPresets(presets);setDefaultPreset(defaultId);
    const preset=presets.find(item=>item.id===defaultId);
-   if(!batchEditor&&!active&&preset&&!settingsTouched.current)applySettings({...preset.settings,printer:preset.settings.printer||selectedPrinter});
+   if(!batchEditor&&!active&&preset&&!settingsTouched.current)applySettings({...preset.settings,printer:preset.settings.printer||printer});
   }).catch(error);
   return()=>{current=false};
  },[active?.id]);
- const printer=selectedPrinter;
+
  const refreshPrinters=()=>{
   void queryClient.invalidateQueries({queryKey:['printers']});
   refreshCapabilities(value=>value+1);
@@ -189,7 +196,7 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  const [capabilityRefresh,refreshCapabilities]=useState(0);
  useEffect(()=>{
   let current=true;setCapabilities(undefined);setCapabilityError('');
-  if(printer)void window.bloom.call('printerCapabilities',{printer,settings:{...options,printable:undefined}}).then(value=>{if(current)setCapabilities(value)}).catch(e=>{if(current)setCapabilityError(e.message)});
+  if(printer)void window.bloom.call('printerCapabilities',{printer,settings:{...options,printable:undefined},warmPrintView:!isVirtualPrinter(printer),reuseRecent:capabilityRefresh===0}).then(value=>{if(current)setCapabilities(value)}).catch(e=>{if(current)setCapabilityError(e.message)});
   return()=>{current=false};
  },[printer,paper,paperWidth,paperHeight,options.orientation,capabilityRefresh]);
  const twoSided=duplex!=='simplex';
@@ -245,13 +252,14 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  const supplyWarning=capabilities?printerSupplyWarning(capabilities.error):'';
  let driverBlock=capabilityError&&!driverFallback?'Could not read the selected printer’s settings. Check the connection and refresh printers.':'';
  if(capabilities){try{validateSubmissionPrinter(schemas.print.parse({id:active?.id??'preview',...options}),capabilities,virtualPrinter)}catch(e){driverBlock=e instanceof Error?e.message:String(e)}}
- const printerNotice=!printerListed?(printers.length?'Select an available Windows printer.':'Windows returned no printers. Add one under Windows Settings > Printers & scanners, then refresh.'):
+ const printerNotice=!printerListed?(printers.length?'Select a paper printer. If none is listed, add it in Windows and refresh.':'Windows returned no printers. Add one under Windows Settings > Printers & scanners, then refresh.'):
   pdfOutput?'This printer creates a PDF file. Choose a physical printer to print on paper.':
-  driverBlock||(driverFallback?'Windows could not read the printer settings. Standard printing is available. Two-sided jobs use manual paper reloading.':!capabilities?'Checking Windows printer capabilities.':supplyWarning||(virtualPrinter?'This virtual printer can open a Windows dialog or another app.':''));
- const printBlock=batchEditor?'':active?.status==='Cancelled'?'Reopen the cancelled order before printing.':!printerListed||!pdfOutput&&(driverBlock||!capabilities&&!driverFallback)?printerNotice:'';
+  fileOutput?'Choose a paper printer instead of a file destination.':driverBlock||(driverFallback?'Windows could not read the printer settings. Standard printing is available. Two-sided jobs use manual paper reloading.':!capabilities?'Checking Windows printer capabilities.':supplyWarning||(virtualPrinter?'This virtual printer can open a Windows dialog or another app.':''));
+ const printBlock=batchEditor?'':active?.status==='Cancelled'?'Reopen the cancelled order before printing.':!printerListed||pdfOutput||fileOutput||(driverBlock||!capabilities&&!driverFallback)?printerNotice:'';
  const messageCustomer=active?active.customer_id:preview?.customer_id;
  useEffect(()=>setSkipAutoMessages(active?.skipAutoMessages??false),[messageCustomer,active?.id,active?.skipAutoMessages]);
  const formReady=!!preview&&countsReady&&pricingReady&&!!calculation&&!calculationError&&!countError&&(!popupOrder||!!active);
+ const blockedReason=printBlock||countError||calculationError||(!preview?'Select a document first.':pricingError?'Could not load prices. Click Retry loading prices.':!pricingReady?'Loading shop prices. Please try again shortly.':!countsReady?'Reading page counts. Please wait for the preview.':popupOrder&&!active?'Refreshing this order. Please wait.':!calculation?'Check the page selection and print settings.':'');
  function resetDefaults(){
   const preset=presets.find(item=>item.id===defaultPreset);
   settingsTouched.current=true;
@@ -276,13 +284,14 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
    }
    if(saveOnly){await refresh();return}
    if(pdfOutput){await window.bloom.call('savePrintPdf',{id,...options});await refresh();return}
-   await window.bloom.call('print',{id,...options,skipAutoMessages});
+   await window.bloom.call('print',{id,...options,skipAutoMessages,fastStart:preview.mime==='application/pdf'});
    localStorage.setItem('lastDocumentPrinter',printer);
-   state.set({pdfPrintAttachment:'',view:'Print Queue',job:id});
-   await refresh();
+   printResult(printer,'Order '+id+' was accepted by Windows.');
+   await refresh().catch(error);
   }catch(e){
    if(id&&!active)void refresh();
    const reason=(e instanceof Error?e.message:String(e)).replace(/^Error invoking remote method 'bloom:call':\s*(?:Error:\s*)?/,'');
+   if(!saveOnly&&!batchEditor)printResult(printer,reason,true);
    if(attachmentId)setPopupError(reason);else error(new Error(reason));
   }finally{submitInFlight.current=false;setSaving(false)}
  }
@@ -290,14 +299,14 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  <select aria-label="Order" value={active?.id??''} onChange={e=>state.set({job:e.target.value})}><option value="">New order</option>{data.jobs.map(j=><option key={j.id} value={j.id}>{j.id} - {name(data,j.customer_id)}</option>)}</select>
  <div className="studio-files">{docs.map(item=><button key={item.id} type="button" aria-pressed={preview?.id===item.id} onClick={()=>setFile(item.id)}><DocumentThumbnail id={item.id}/><span>{item.name}<small>{counts[item.id]!==undefined?counts[item.id]+' pages':'Select to inspect'}</small></span></button>)}</div>{!docs.length&&<small>No ready files</small>}
  {active&&<p className="subtle">Each file starts on a fresh physical sheet. The settings shown apply to every file in this submission.</p>}</Panel>}
- {!batchEditor&&<Panel><div className="panel-head"><h2>Print preview</h2>{preview&&<small>{preview.name}</small>}</div>{preview?<>
+ {!batchEditor&&<Panel className="live-sheet"><div className="panel-head"><h2>Print preview</h2>{preview&&<small>{preview.name}</small>}</div>{preview?<>
  {<Tabs label="Preview mode" values={['Final sheet','Source']} value={previewMode==='sheet'?'Final sheet':'Source'} onChange={value=>setPreviewMode(value==='Final sheet'?'sheet':'source')}/>}
  {previewMode==='sheet'?<ImposedPreview id={preview.id} input={{id:active?.id??'preview',...options}}/>:<DocumentPreview key={preview.id} id={preview.id}/>}
  </>:<Empty title="Choose a document"><p>Import files from Documents to prepare a print order.</p></Empty>}
  {calculation&&<div className="print-calculation-summary" aria-live="polite"><div><small>Selected pages</small><strong>{calculation.selectedPages}</strong></div><div><small>Printed sides</small><strong>{calculation.printedSides}</strong></div><div><small>Physical sheets</small><strong>{calculation.totalPhysicalSheets}</strong></div><div><small>Blank sides</small><strong>{calculation.blankSides}</strong></div><div><small>Colour sides</small><strong>{calculation.colourSides}</strong></div><div><small>Black &amp; white sides</small><strong>{calculation.blackAndWhiteSides}</strong></div><div><small>Estimate</small><strong>{money(estimatedTotal)}</strong></div></div>}
  {calculation&&files.length>1&&<Table headers={['File','Pages','Sheets','Estimate']}>{calculation.files.map(item=><tr key={item.id}><td>{files.find(file=>file.id===item.id)?.name}</td><td>{item.calculation.selectedPages}</td><td>{item.calculation.totalPhysicalSheets}</td><td>{money(item.calculation.finalTotal)}</td></tr>)}</Table>}
  </Panel>}
- <Panel className="document-print-settings"><form className="stack" onSubmit={submit} onChangeCapture={()=>{settingsTouched.current=true}}><div inert={saving} className={batchEditor?"stack":"stack document-print-settings-scroll"}>{!batchEditor&&<h2>Print settings</h2>}
+ <Panel className="document-print-settings"><form className="stack" onSubmit={submit} onChangeCapture={()=>{setPreviewMode('sheet');settingsTouched.current=true}}><div inert={saving} className={batchEditor?"stack":"stack document-print-settings-scroll"}>{!batchEditor&&<h2>Print settings</h2>}
  <div className="form-grid">
  <label>Print type<select value={printProducts.find(product=>product.media===options.documentMedia&&product.paper===paper)?.label??''} disabled={!!matched} onChange={e=>{
   const product=printProducts.find(item=>item.label===e.target.value);
@@ -313,7 +322,7 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
   if(value===printer)return;
   setCapabilities(undefined);setCapabilityError('');
   setAdvanced(prior=>({...prior,tray:undefined,driverDpi:undefined}));
-  setPrinter(value);
+  selectPrinter(value);
  }} labelOutput/></label>
  {preview?.mime==='application/pdf'&&<div className="quick-print-types" role="group" aria-label="Print type">
   <Button className="secondary" aria-pressed={quickHandling==='size'&&!twoSided} onClick={()=>{selectPagesPerSide(1);setDuplex('simplex')}}><FileText size={15}/> Normal document</Button>
@@ -424,12 +433,16 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
  {countError&&<p role="alert">{countError}</p>}{calculationError&&<p role="alert">{calculationError}</p>}{files.length>0&&!countsReady&&!countError&&<p role="status">Reading each file's page count...</p>}
  {pricingError?<Button className="quiet" onClick={()=>void loadPricing()}>Retry loading prices</Button>:!pricingReady&&<small role="status">Loading shop prices...</small>}
  {!batchEditor&&(printBlock||printerNotice)&&<small role="status" id={printBlockId}>{printBlock||printerNotice}</small>}
+ {(!printerListed||virtualPrinter)&&suggested&&suggested!==printer&&<Button className="secondary" onClick={()=>{setCapabilities(undefined);setCapabilityError('');setAdvanced(prior=>({...prior,tray:undefined,driverDpi:undefined}));selectPrinter(suggested)}}>Use {suggested}</Button>}
+ {(!printerListed||virtualPrinter)&&!suggested&&<Button className="secondary" onClick={()=>void window.bloom.call('openPrinterSettings',null).catch(error)}>Open Windows printer settings</Button>}
  {printBlock&&<Button className="quiet" onClick={refreshPrinters}>Refresh printers</Button>}
  {!batchEditor&&!pdfOutput&&messageCustomer&&<SkipAutoMessages value={skipAutoMessages} change={setSkipAutoMessages} disabled={saving}/>}
  <PrinterPropertiesButton printer={printer} disabled={saving} onClose={()=>refreshCapabilities(value=>value+1)}/>
  {!active&&!batchEditor&&<Button className="quiet" disabled={!formReady||saving} onClick={()=>void submit(undefined,true)}>Save order for later</Button>}
  </div>
- <Button type="submit" aria-describedby={!batchEditor&&(printBlock||printerNotice)?printBlockId:undefined} aria-busy={saving} disabled={saving||!formReady||!!printBlock} title="දැන් Print කරන්න"><Printer size={17}/>{batchEditor?'Apply settings to this PDF':pdfOutput?'Save PDF':'Print Now'}</Button>
+ <Button type="submit" aria-describedby={!batchEditor&&(printBlock||printerNotice)?printBlockId:undefined} aria-busy={saving} disabled={saving||!!batchEditor&&!formReady}
+ data-blocked={!batchEditor&&!!blockedReason} title={blockedReason||'Print Now'}
+ onClick={event=>{if(!batchEditor&&blockedReason){event.preventDefault();explainPrintBlock(printer,blockedReason)}}}><Printer size={17}/>{batchEditor?'Apply settings to this PDF':'Print Now'}</Button>
  </div>
  </form></Panel></div>;
 }

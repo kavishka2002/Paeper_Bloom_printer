@@ -274,7 +274,17 @@ test('signed Cloud events produce one customer, media record, automatic order an
   await engine.call('confirmPrice',{id:eventOrder,total:2300});
   await engine.call('confirmPrice',{id:eventOrder,total:2300});
   const readyNotice='ඔබගේ ඇණවුම මුද්‍රණය කිරීමට සූදානම්. රැකියා අංකය: '+eventOrder;
-  const queuedNotice='ඔබගේ ඇණවුම මුද්‍රණ පෝලිමට එක් කර ඇත.\nඇණවුම් අංකය: '+eventOrder;
+  const queuedNotice=[
+   '🎉 *ඔබගේ ඇණවුම සූදානම්!*',
+   'ආයුබෝවන් '+state.customers[0].name+',',
+   'ඔබ අප වෙත ලබාදුන් මුද්‍රණ ඇණවුම සාර්ථකව සූදානම් කර ඇත. ✅',
+   '🏬 *වෙළඳසැල:* '+state.settings.shop+'\n📦 *ඇණවුම් අංකය:* '+eventOrder,
+   'ඔබට පහසු වේලාවක අපගේ වෙළඳසැලට පැමිණ ඔබගේ ඇණවුම ලබාගත හැකිය.',
+   'අපගේ සේවාව තෝරාගැනීම පිළිබඳව ස්තූතියි! 💐',
+   '*'+state.settings.shop+'*',
+   state.settings.shop+' / Order '+eventOrder+'\n1 PDF\n'+state.attachments[0].name,
+   '*Total LKR 23.00*'
+  ].join('\n\n');
   const completedNotice='ඔබගේ මුද්‍රණ කටයුතු අවසන් වී ඇත. රැකියා අංකය: '+eventOrder+'. මුළු මුදල: රු. 23.00';
   await engine.call('stage',{id:eventOrder,status:'Ready to Print'});
   await engine.call('stage',{id:eventOrder,status:'Processing'});
@@ -291,16 +301,16 @@ test('signed Cloud events produce one customer, media record, automatic order an
   await engine.call('printFinish',{id:submission,error:'',partial:false});
   await engine.call('printFinish',{id:submission,error:'',partial:false});
   assert.equal((await engine.call('snapshot',null)).messages.some(m=>m.body===completedNotice),false);
+  for(let i=0;i<40&&!(await engine.call('snapshot',null)).messages.some(m=>m.body===queuedNotice);i++)await new Promise(resolve=>setTimeout(resolve,25));
+  assert.equal((await engine.call('snapshot',null)).messages.filter(m=>m.body===queuedNotice).length,1);
   await engine.call('queue',{id:submission,status:'Completed'});
   assert.equal((await engine.call('snapshot',null)).jobs.find(job=>job.id===eventOrder).status,'Ready for Pickup');
   await engine.call('stage',{id:eventOrder,status:'Ready for Pickup'});
   await engine.call('stage',{id:eventOrder,status:'Completed'});
   const stageMessages=(await engine.call('snapshot',null)).messages;
-  for(const text of ['Registered '+eventOrder,readyNotice,'Started '+eventOrder,queuedNotice,'Collected '+eventOrder,'Price '+eventOrder+': 23.00'])assert.equal(stageMessages.filter(m=>m.body===text).length,1);
+  for(const text of ['Registered '+eventOrder,queuedNotice,'Collected '+eventOrder,'Price '+eventOrder+': 23.00'])assert.equal(stageMessages.filter(m=>m.body===text).length,1);
   assert.equal(stageMessages.some(m=>m.body===completedNotice),false);
-  const pickupMessages=stageMessages.filter(m=>m.body.startsWith('Pickup '+eventOrder+': 23.00\n\n'));
-  assert.equal(pickupMessages.length,1);
-  assert.ok(pickupMessages[0].body.endsWith('Total LKR 23.00\nPaid LKR 0.00\nBalance LKR 23.00'));
+  assert.equal(stageMessages.some(m=>m.body===readyNotice||m.body==='Started '+eventOrder||m.body.startsWith('Pickup '+eventOrder)),false);
   const eventLog=await engine.call('notificationLog',null);assert.ok(eventLog.filter(n=>n.rule_id.startsWith('event-')).every(n=>n.sendAttempts.length===1&&n.status==='Accepted'));
   assert.equal(eventLog.some(item=>item.rule_id==='default-pickup'),false);
   await engine.call('rule',{id:'event-pickup',name:'pickup',trigger:'pickup',keyword:'',actions:['reply'],text:'Pickup {job_id}: {total_amount}',debounceSeconds:0,enabled:false,graph:''});
@@ -310,11 +320,33 @@ test('signed Cloud events produce one customer, media record, automatic order an
   await engine.call('printFinish',{id:pickupSubmission,error:'',partial:false});
   await engine.call('queue',{id:pickupSubmission,status:'Completed'});
   await engine.call('stage',{id:pickupOrder,status:'Ready for Pickup'});
-  const pickup=(await engine.call('snapshot',null)).messages.find(message=>message.body.startsWith('🎉 *ඔබගේ ඇණවුම සූදානම්!*')&&message.body.includes(pickupOrder));
-  assert.ok(pickup);
-  assert.ok(pickup.body.includes('ආයුබෝවන් '+state.customers[0].name+','));
-  assert.ok(pickup.body.includes('*'+state.settings.shop+'*\n\n'));
-  assert.ok(pickup.body.endsWith('Total LKR 23.00\nPaid LKR 0.00\nBalance LKR 23.00'));
+  const sent=(await engine.call('snapshot',null)).messages.filter(m=>m.body.includes(pickupOrder));
+  assert.equal(sent.filter(m=>m.body.includes('23.00')).length,1);
+  assert.equal(sent.filter(m=>m.body.startsWith('🎉 *ඔබගේ ඇණවුම සූදානම්!*')).length,1);
+  const names=['820665.pdf','94016415-transaction.pdf','820665.pdf','AI-ML-cv.pdf'];
+  const files=[];
+  for(const [index,name] of names.entries()){
+   const path=join(root,name);
+   await writeFile(path,'%PDF-1.7\n% invoice test '+index);
+   await engine.call('importLocal',{paths:[path],customer:state.customers[0].id});
+   files.push((await engine.call('snapshot',null)).attachments.find(a=>a.name===name&&!files.includes(a.id)).id);
+  }
+  const options={paper:'A4',copies:1,colour:false,landscape:false,duplex:'simplex',range:'',nup:1};
+  const output={...options,printer:'Fixture only',rotation:0,fit:'contain',layout:'single'};
+  const calculations=files.map(id=>({id,settings:{documentPages:1,copies:1,paper:'A4',mode:'mono',pagesPerSide:1,duplex:'simplex',imposition:'ordinary',pricing:{basis:'sheet',mono:1000,colour:4000}}}));
+  const batch=await engine.call('order',{customer:state.customers[0].id,files,copies:1,paper:'A4',colour:false,price:0,discount:0,charge:0,calculations,
+   printSettings:{...output,batchPdfFiles:Object.fromEntries(files.map(id=>[id,options]))}});
+  await engine.call('payment',{id:batch,amount:1500,method:'Cash'});
+  const receipts=async()=>(await engine.call('snapshot',null)).messages.filter(m=>m.body.includes(' / Order '+batch+'\n'));
+  for(const offset of [0,2]){
+   assert.equal((await receipts()).length,0);
+   const entry=await engine.call('printStart',{id:batch,...output,fileSelection:files.slice(offset,offset+2)});
+   await engine.call('printFinish',{id:entry,error:'',partial:false});
+  }
+  for(let i=0;i<40&&!(await receipts()).length;i++)await new Promise(resolve=>setTimeout(resolve,25));
+  const bills=await receipts();
+  assert.equal(bills.length,1);
+  assert.ok(bills[0].body.endsWith('4 PDFs\n'+names.join('\n')+'\n\n*Total LKR 40.00*'));
   await engine.call('reply',{id:state.customers[0].id,text:'Received.'});
   assert.equal((await engine.call('snapshot',null)).messages.at(-1).status,'accepted');
   const stale=JSON.parse(body);
@@ -326,12 +358,12 @@ test('signed Cloud events produce one customer, media record, automatic order an
   assert.equal((await fetch(endpoint,{method:'POST',body:staleBody,headers:{'x-hub-signature-256':staleSignature}})).status,200);
   const staleCustomer=(await engine.call('snapshot',null)).customers.find(c=>c.phone==='15555550124');
   await assert.rejects(engine.call('reply',{id:staleCustomer.id,text:'Received.'}),/Meta Cloud API reply window has expired/);
-  await engine.call('rule',{id:'delayed-ready',name:'Delayed ready',trigger:'ready-to-print',keyword:'',actions:['reply'],text:'Preparing {job_id}',debounceSeconds:300,enabled:true,graph:''});
+  await engine.call('rule',{id:'delayed-registration',name:'Delayed registration',trigger:'order-created',keyword:'',actions:['reply'],text:'Preparing {job_id}',debounceSeconds:300,enabled:true,graph:''});
   for(const skipAtCreation of [true,false]){
    const order=await engine.call('order',{customer:state.customers[0].id,files:[state.attachments[0].id],copies:1,paper:'A4',colour:false,price:1000,discount:0,charge:0,skipAutoMessages:skipAtCreation});
    if(!skipAtCreation){
     await engine.call('stage',{id:order,status:'Ready to Print'});
-    const delayed=(await engine.call('notificationLog',null)).find(item=>item.rule_id==='delayed-ready'&&item.event_key==='ready-to-print:'+order);
+    const delayed=(await engine.call('notificationLog',null)).find(item=>item.rule_id==='delayed-registration'&&item.event_key==='order-created:'+order);
     assert.equal(delayed?.status,'Pending');
    }
    const entry=await engine.call('printStart',{id:order,printer:'Fixture only',skipAutoMessages:true});
@@ -342,7 +374,7 @@ test('signed Cloud events produce one customer, media record, automatic order an
    assert.equal(snapshot.jobs.find(item=>item.id===order).status,'Ready for Pickup');
    const log=(await engine.call('notificationLog',null)).filter(item=>item.event_key.endsWith(':'+order));
    assert.equal(log.some(item=>['print-queued','print-completed','pickup'].includes(item.event_key.split(':')[0])),false);
-   if(!skipAtCreation)assert.equal(log.find(item=>item.rule_id==='delayed-ready')?.status,'Cancelled');
+   if(!skipAtCreation)assert.equal(log.find(item=>item.rule_id==='delayed-registration')?.status,'Cancelled');
   }
   await engine.call('logout',null);
   await assert.rejects(engine.call('reply',{id:state.customers[0].id,text:'Received.'}),/offline/);
@@ -405,18 +437,25 @@ test('WhatsApp Web QR, direct message attachment intake, automation and replies 
   assert.equal(afterOutgoingDownload.attachments.find(file=>file.id===outgoingFile.id).status,'Ready');
   assert.equal(afterOutgoingDownload.jobs.length,1);
   const selected=await engine.call('webChatSync',{id:state.customers.find(c=>c.phone).id});
-  assert.deepEqual(selected,{messages:2,documents:2,partial:true});
+  assert.deepEqual(selected,{messages:4,documents:3,partial:true});
   await engine.call('webChatSync',{id:state.customers.find(c=>c.phone).id});
   let afterSelectedSync;
   for(let attempt=0;attempt<40;attempt++){
    afterSelectedSync=await engine.call('snapshot',null);
-   if(['deep-document','deep-image'].every(id=>afterSelectedSync.attachments.some(file=>file.message_id===id&&file.status==='Ready')))break;
+   if(afterSelectedSync.attachments.some(file=>file.message_id==='deep-archive'&&file.status==='Downloaded')&&['deep-document','deep-image'].every(id=>afterSelectedSync.attachments.some(file=>file.message_id===id&&file.status==='Ready')))break;
    await new Promise(resolve=>setTimeout(resolve,25));
   }
   assert.equal(afterSelectedSync.attachments.filter(file=>file.name==='older-notes.pdf').length,1);
   assert.equal(afterSelectedSync.attachments.find(file=>file.message_id==='deep-document').mime,'application/pdf');
   assert.equal(afterSelectedSync.attachments.find(file=>file.message_id==='deep-image').mime,'image/png');
+  assert.match(await readFile(join(root,'web-lifecycle.log'),'utf8'),/cached-photo/);
   assert.equal(afterSelectedSync.messages.some(message=>message.kind==='notification_template'),false);
+  assert.equal(afterSelectedSync.messages.find(m=>m.id==='deep-long-text').body,'Long message '.repeat(600));
+  const archive=afterSelectedSync.attachments.find(file=>file.message_id==='deep-archive');
+  assert.equal(archive.status,'Downloaded');
+  assert.equal(archive.bytes,22);
+  assert.equal((await engine.call('attachmentForSave',{id:archive.id})).name,'notes.zip');
+  await assert.rejects(engine.call('attachmentData',{id:archive.id}),/not available/);
   assert.equal(afterSelectedSync.jobs.length,1);
   await engine.call('rule',{name:'Old chat automatic reply',trigger:'pickup',keyword:'',actions:['reply'],text:'Ready.',enabled:true,graph:''});
   await assert.rejects(engine.call('stage',{id:state.jobs[0].id,status:'Ready for Pickup'}),/Confirm physical printing/);
@@ -427,7 +466,7 @@ test('WhatsApp Web QR, direct message attachment intake, automation and replies 
   await engine.call('stage',{id:state.jobs[0].id,status:'Ready for Pickup'});
   const afterAutomation=await engine.call('snapshot',null);
   assert.equal(afterAutomation.messages.length,afterSelectedSync.messages.length);
-  assert.equal(afterAutomation.activity.some(a=>a.kind==='Automation failed'&&a.detail==='Old chat automatic reply'),true);
+  assert.equal(afterAutomation.activity.some(a=>a.kind==='Automation failed'&&a.detail==='Old chat automatic reply'),false);
   await engine.call('reply',{id:state.customers.find(c=>c.phone).id,text:'Received.'});
   assert.equal((await engine.call('snapshot',null)).messages.at(-1).direction,'outgoing');
   await writeFile(join(root,'live-event-missed'),'Only WhatsApp history has this PDF');
@@ -676,7 +715,9 @@ test('WhatsApp Web reconnects automatically and restores the provider after rest
   const reconnecting=await waitFor('Reconnecting');
   assert.ok(reconnecting.messages.some(message=>message.id==='fixture-old-pdf'));
   await engine.call('stage',{id:order,status:'Ready to Print'});
-  const notice=async()=>(await engine.call('notificationLog',null)).find(item=>item.event_key==='ready-to-print:'+order);
+  const submission=await engine.call('printStart',{id:order,printer:'Fixture only'});
+  await engine.call('printFinish',{id:submission,error:'',partial:false});
+  const notice=async()=>(await engine.call('notificationLog',null)).find(item=>item.event_key==='print-queued:'+order);
   const waiting=await notice();
   assert.equal(waiting.status,'Pending');
   assert.equal(waiting.attempts,0);
@@ -916,6 +957,10 @@ test('PDF Studio registers a walk-in print copy and reuses the same prepared PDF
   const bytes=await pdf.save();
   const id=await engine.call('importStudioPrint',{name:'Studio output',bytes});
   assert.equal(await engine.call('importStudioPrint',{name:'Studio output copy',bytes}),id);
+  const large=new Uint8Array(33*1024**2).fill(32);
+  large.set(bytes);
+  const largeId=await engine.call('importStudioPrint',{name:'Large studio output',bytes:large});
+  assert.equal((await engine.call('snapshot',null)).attachments.find(file=>file.id===largeId).bytes,large.length);
   const snapshot=await engine.call('snapshot',null);
   const attachment=snapshot.attachments.find(item=>item.id===id);
   assert.equal(attachment.status,'Ready');

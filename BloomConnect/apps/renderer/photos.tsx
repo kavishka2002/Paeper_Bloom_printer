@@ -1,3 +1,4 @@
+import {explainPrintBlock,printResult} from './print-result';
 import {laserMedia,printProducts} from '../../packages/printing/print-products';
 import {SkipAutoMessages} from './print-settings';
 import {DuplexOptions} from './print-settings';
@@ -11,7 +12,7 @@ import type {PricingRule} from '../../packages/shared/contracts';
 import {colomboDay,DetailDrawer,Tabs} from './design';
 import type {PrinterCapabilities} from '../../packages/printing/windows';
 import {useEffect,useRef,useState} from 'react';
-import {useData,Button,Panel,PrinterSelect,PrinterPropertiesButton,money,stamp,name} from './context';
+import {usePaperPrinter,useData,Button,Panel,PrinterSelect,PrinterPropertiesButton,money,stamp,name} from './context';
 import {useWorkspace} from './state';
 import {DocumentPreview,DocumentThumbnail,ImposedPreview,inspectDocument} from './pdf';
 import {cellBox,constrainPhotoFrame,contentBox,photoPlacementGeometry,planPhotos,reorderPhotoFrames,tightPhotoFrame,type DocumentInfo} from '../../packages/printing/plan';
@@ -123,9 +124,10 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  const [pdfCopies,setPdfCopies]=useState(1),[pdfNup,setPdfNup]=useState(1),[pdfDuplex,setPdfDuplex]=useState<'simplex'|'longEdge'|'shortEdge'>('simplex'),[pdfColour,setPdfColour]=useState(false);
  const [extraPdfs,setExtraPdfs]=useState<string[]>([]),[pdfPages,setPdfPages]=useState<Record<string,number>>({}),[pdfPreview,setPdfPreview]=useState('');
  const [customer,setCustomer]=useState(active?(active.customer_id??'walk-in'):state.customer),[selected,setSelected]=useState<string[]>([]),[items,setItems]=useState<Record<string,Item>>({});
- const [paper,setPaper]=useState<'A4'|'A3'|'A5'|'A6'|'Letter'|'Legal'|'Custom'>('A4'),[printer,setPrinter]=useState(data.settings?.printer||localStorage.getItem('lastPhotoPrinter')||''),[landscape,setLandscape]=useState(false),[size,setSize]=useState('4 × 6 inch'),[quantity,setQuantity]=useState(1),[margin,setMargin]=useState(5),[gap,setGap]=useState(2),[guides,setGuides]=useState(false),[fit,setFit]=useState<'contain'|'cover'>('contain'),[colour,setColour]=useState(true),[date,setDate]=useState(''),[unprinted,setUnprinted]=useState(false),[busy,setBusy]=useState(false),[infos,setInfos]=useState<DocumentInfo[]>([]),[failure,setFailure]=useState('');
+ const {printer,suggested,select:selectPrinter,restore:setPrinter}=usePaperPrinter(data.settings?.printer||'','lastPhotoPrinter');
+ const [paper,setPaper]=useState<'A4'|'A3'|'A5'|'A6'|'Letter'|'Legal'|'Custom'>('A4'), [landscape,setLandscape]=useState(false),[size,setSize]=useState('4 × 6 inch'),[quantity,setQuantity]=useState(1),[margin,setMargin]=useState(5),[gap,setGap]=useState(2),[guides,setGuides]=useState(false),[fit,setFit]=useState<'contain'|'cover'>('contain'),[colour,setColour]=useState(true),[date,setDate]=useState(''),[unprinted,setUnprinted]=useState(false),[busy,setBusy]=useState(false),[infos,setInfos]=useState<DocumentInfo[]>([]),[failure,setFailure]=useState('');
  useEffect(()=>{const {policy:saved}=effectivePhotoPricing(findPhotoPricing(pricingRules,{paper,photoMedia:media,duplex})?.policy,data.settings!,duplex,isNamedPrintProduct({paper,photoMedia:media}),paper);setPaperRate((saved?.paperPerSheet??0)/100);setFinishing((saved?.finishing??0)/100);setMonoRate((saved?.mono??data.settings?.photo??0)/100);setBilling(saved.basis==='photo'||saved.basis==='side'?saved.basis:'sheet');setRate((saved?.colour??data.settings?.photo??0)/100);setSetupFee((saved?.setup??0)/100);setSizeRates(Object.fromEntries(Object.entries(saved?.photoSizes??{}).map(([key,v])=>[key,v/100])))},[paper,media,twoSided,pricingRules]);
- useEffect(()=>{if(active&&active.id===createdOrder.current){createdOrder.current=undefined;return}let saved=active?.printSettings;const previous=data.queue.find(q=>q.job_id===active?.id&&q.settings&&['Submitted','Completed','Unconfirmed'].includes(q.status));if(!saved&&previous?.settings){try{const prior=normalizedSettings(JSON.parse(previous.settings));if(Object.keys(prior.photoItems).length)saved=prior}catch{}}setBatchFilters({});setFilterNotice('');setSettingsOpen(false);setEditorOpen(false);setOriginal('');setPast([]);setFuture([]);setInk('inherit');setColour(saved?.colour??true);setCharge((saved?.photoAdjustments?.charge??0)/100);setDiscount((saved?.photoAdjustments?.discount??0)/100);setPdfPrinter(saved?.pdfSettings?.printer??'');setAutoFit(!saved);setCustomGrid(!!saved?.photoGrid);setRows(saved?.photoGrid?.rows??1);setColumns(saved?.photoGrid?.columns??1);setGridCapacity(saved?.photoGrid?.capacity);setDuplex(saved?.duplex??'simplex');setOrder(saved?.order??'horizontal');setFit(saved?.fit??'contain');setSelected(active?[...new Set([...(saved?.fileSelection??[]),...active.files])].filter(id=>data.attachments.find(a=>a.id===id)?.mime.startsWith('image/')&&(!Object.keys(saved?.photoItems??{}).length||!!saved?.photoItems?.[id])):state.photoDraft);if(state.photoDraft.length)state.set({photoDraft:[],lightenPhotoDraft:false});setItems(!active&&state.lightenPhotoDraft?Object.fromEntries(state.photoDraft.map(id=>[id,{...defaultItem(),documentLightening:defaultLightening}])):Object.fromEntries(Object.entries(saved?.photoItems??{}).map(([id,v])=>[id,{...v,rotation:v.rotation??0,fit:v.fit??'contain'}])));setCustomer(active?(active.customer_id??'walk-in'):state.customer);setExtraPdfs(active&&!saved?.photoBatch?active.files.filter(id=>data.attachments.find(a=>a.id===id)?.mime==='application/pdf'):[]);setLayoutCopies(saved?.copies??1);setMedia(saved?.photoMedia??'Default');if(saved){setPaper(['A4','A3','A5','A6','Letter','Legal','Custom'].includes(saved.paper)?saved.paper as typeof paper:'A4');setPrinter(saved.printer);setLandscape(saved.landscape);setMargin(saved.marginMm??5);setGap(saved.gapMm??2);setGuides(saved.photo?.cutGuides??false);setWhiteBorder(saved.photo?.whiteBorderMm??0);setMaxPerSheet(saved.photoMaxPerSheet??0);setPaperWidth(saved.customPaper?.widthMm??210);setPaperHeight(saved.customPaper?.heightMm??297);setDpi(saved.adaptiveRenderDpi||saved.renderDpi===undefined?'auto':saved.renderDpi);setSmoothing(saved.smoothing??true);setPdfCopies(saved.pdfSettings?.copies??1);setPdfNup(saved.pdfSettings?.nup??1);setPdfDuplex(saved.pdfSettings?.duplex??'simplex');setPdfColour(saved.pdfSettings?.colour??saved.colour);setArrangement(saved.photoArrangement??'auto');setPositions(saved.photoPositions??[])}},[active?.id]);
+ useEffect(()=>{if(active&&active.id===createdOrder.current){createdOrder.current=undefined;return}let saved=active?.printSettings;const previous=data.queue.find(q=>q.job_id===active?.id&&q.settings&&['Submitted','Completed','Unconfirmed'].includes(q.status));if(!saved&&previous?.settings){try{const prior=normalizedSettings(JSON.parse(previous.settings));if(Object.keys(prior.photoItems).length)saved=prior}catch{}}setBatchFilters({});setFilterNotice('');setSettingsOpen(false);setEditorOpen(false);setOriginal('');setPast([]);setFuture([]);setInk('inherit');setColour(saved?.colour??true);setCharge((saved?.photoAdjustments?.charge??0)/100);setDiscount((saved?.photoAdjustments?.discount??0)/100);setPdfPrinter(isVirtualPrinter(saved?.pdfSettings?.printer??'')?'':saved?.pdfSettings?.printer??'');setAutoFit(!saved);setCustomGrid(!!saved?.photoGrid);setRows(saved?.photoGrid?.rows??1);setColumns(saved?.photoGrid?.columns??1);setGridCapacity(saved?.photoGrid?.capacity);setDuplex(saved?.duplex??'simplex');setOrder(saved?.order??'horizontal');setFit(saved?.fit??'contain');setSelected(active?[...new Set([...(saved?.fileSelection??[]),...active.files])].filter(id=>data.attachments.find(a=>a.id===id)?.mime.startsWith('image/')&&(!Object.keys(saved?.photoItems??{}).length||!!saved?.photoItems?.[id])):state.photoDraft);if(state.photoDraft.length)state.set({photoDraft:[],lightenPhotoDraft:false});setItems(!active&&state.lightenPhotoDraft?Object.fromEntries(state.photoDraft.map(id=>[id,{...defaultItem(),documentLightening:defaultLightening}])):Object.fromEntries(Object.entries(saved?.photoItems??{}).map(([id,v])=>[id,{...v,rotation:v.rotation??0,fit:v.fit??'contain'}])));setCustomer(active?(active.customer_id??'walk-in'):state.customer);setExtraPdfs(active&&!saved?.photoBatch?active.files.filter(id=>data.attachments.find(a=>a.id===id)?.mime==='application/pdf'):[]);setLayoutCopies(saved?.copies??1);setMedia(saved?.photoMedia??'Default');if(saved){setPaper(['A4','A3','A5','A6','Letter','Legal','Custom'].includes(saved.paper)?saved.paper as typeof paper:'A4');setPrinter(saved.printer);setLandscape(saved.landscape);setMargin(saved.marginMm??5);setGap(saved.gapMm??2);setGuides(saved.photo?.cutGuides??false);setWhiteBorder(saved.photo?.whiteBorderMm??0);setMaxPerSheet(saved.photoMaxPerSheet??0);setPaperWidth(saved.customPaper?.widthMm??210);setPaperHeight(saved.customPaper?.heightMm??297);setDpi(saved.adaptiveRenderDpi||saved.renderDpi===undefined?'auto':saved.renderDpi);setSmoothing(saved.smoothing??true);setPdfCopies(saved.pdfSettings?.copies??1);setPdfNup(saved.pdfSettings?.nup??1);setPdfDuplex(saved.pdfSettings?.duplex??'simplex');setPdfColour(saved.pdfSettings?.colour??saved.colour);setArrangement(saved.photoArrangement??'auto');setPositions(saved.photoPositions??[])}},[active?.id]);
  const customerLibrary=data.attachments.filter(a=>a.status==='Ready'&&a.mime.startsWith('image/')&&(!customer||a.customer_id===(customer==='walk-in'?null:customer))&&a.name.toLowerCase().includes(search.toLowerCase())&&(!recent||Date.parse(a.created)>Date.now()-86400000)&&(!date||colomboDay(a.created)===date)&&(!unprinted||!data.jobs.some(j=>j.files.includes(a.id)&&j.status==='Completed')));
  const libraryLimit=Math.min(40-extraPdfs.length,customerLibrary.length);
  const [capabilityAttempt,setCapabilityAttempt]=useState(0);
@@ -133,7 +135,7 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  const [printerCheck,setPrinterCheck]=useState<{key:string;capabilities?:PrinterCapabilities;error?:string}>();
  const capabilities=printerCheck?.key===capabilityKey?printerCheck.capabilities:undefined;
  const capabilityError=printerCheck?.key===capabilityKey?printerCheck.error:undefined;
- useEffect(()=>{let current=true;if(printer&&!isPdfPrinter(printer)&&(paper!=='Custom'||paperWidth>=20&&paperHeight>=20&&paperWidth<=2000&&paperHeight<=2000))void window.bloom.call('printerCapabilities',{printer,settings:normalizedSettings({printer,paper,customPaper:paper==='Custom'?{widthMm:paperWidth,heightMm:paperHeight}:undefined,copies:1,colour,landscape,duplex:'simplex',range:'',rotation:0,fit:'contain',layout:'single'})}).then(c=>{if(current)setPrinterCheck({key:capabilityKey,capabilities:c})}).catch(e=>{if(current)setPrinterCheck({key:capabilityKey,error:e instanceof Error?e.message:String(e)})});return()=>{current=false}},[capabilityKey]);
+ useEffect(()=>{let current=true;if(printer&&!isPdfPrinter(printer)&&(paper!=='Custom'||paperWidth>=20&&paperHeight>=20&&paperWidth<=2000&&paperHeight<=2000))void window.bloom.call('printerCapabilities',{printer,warmPrintView:!isVirtualPrinter(printer),reuseRecent:capabilityAttempt===0,settings:normalizedSettings({printer,paper,customPaper:paper==='Custom'?{widthMm:paperWidth,heightMm:paperHeight}:undefined,copies:1,colour,landscape,duplex:'simplex',range:'',rotation:0,fit:'contain',layout:'single'})}).then(c=>{if(current)setPrinterCheck({key:capabilityKey,capabilities:c})}).catch(e=>{if(current)setPrinterCheck({key:capabilityKey,error:e instanceof Error?e.message:String(e)})});return()=>{current=false}},[capabilityKey]);
  const pdfKey=extraPdfs.join('|');useEffect(()=>{let current=true;setPdfPages({});void (async()=>{const result:Record<string,number>={};for(const id of extraPdfs)result[id]=(await inspectDocument(id)).pages.length;if(current)setPdfPages(result)})().catch(error);return()=>{current=false}},[pdfKey]);
  const key=JSON.stringify([...selected].sort());
  useEffect(()=>{let current=true;setInfos([]);setFailure('');setFilterNotice('');void (async()=>{const values=[];for(const id of selected)values.push(await inspectDocument(id));if(current)setInfos(values)})().catch(e=>{if(current)setFailure(e.message)});return()=>{current=false}},[key]);
@@ -165,7 +167,7 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  const supplyWarning=capabilities?printerSupplyWarning(capabilities.error):'';
  const virtualPrinter=isVirtualPrinter(printer)||isVirtualPrinter(capabilities?.driver??'')||isFileOutputPrinter(capabilities?.port??'');
  const driverFallback=!capabilities&&canPrintWithoutCapabilities({...options,photoBatch:true});
- let printerProblem=active?.status==='Cancelled'?'Reopen the cancelled order before printing.':exportPrinter?'':!printers.some(item=>item.name===printer)?'Select an available Windows printer.':capabilityError&&!driverFallback?'Could not read printer settings. Use standard paper and margins of at least 5 mm, or refresh printers.':'';
+ let printerProblem=active?.status==='Cancelled'?'Reopen the cancelled order before printing.':exportPrinter||isFileOutputPrinter(capabilities?.port??'')?'Select a paper printer.':!printers.some(item=>item.name===printer)?'Select an available Windows printer.':capabilityError&&!driverFallback?'Could not read printer settings. Use standard paper and margins of at least 5 mm, or refresh printers.':'';
  if(capabilities&&!printerProblem&&!exportPrinter){
   try{validateSubmissionPrinter(normalizedSettings({...options,colour:outputColour}),capabilities,virtualPrinter)}catch(e){printerProblem=e instanceof Error?e.message:String(e)}
  }
@@ -481,11 +483,13 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  const photosToPrint=selected.filter(id=>!alreadyQueued.has(id));
  const pdfsToPrint=extraPdfs.filter(id=>!alreadyQueued.has(id));
  async function submitPhotos(operation:'print'|'savePrintPdf',includePdfs=false){
+  const destinations=[...new Set([...(photosToPrint.length?[printer]:[]),...(includePdfs&&pdfsToPrint.length?[pdfOutput.printer]:[])])].join(', ');
   if(submitting.current||(operation==='print'?printBlocked||!photosToPrint.length&&!pdfsToPrint.length:exportBlocked))return;
   submitting.current=true;
   setBusy(true);
   let created:string|undefined;
   try{
+   if(includePdfs&&pdfsToPrint.length&&isPdfPrinter(pdfOutput.printer))return printResult(pdfOutput.printer,'Choose a paper printer for PDFs.',true);
    const id=active?.id??(created=await createOrder(false));
    if(active&&(addedPhotos||adjustmentsEdited||copiesEdited||productEdited))await window.bloom.call('updatePhotoOrder',{
     id,files:[...selected,...extraPdfs],printSettings:normalizedSettings(options),total:orderTotal,
@@ -493,17 +497,20 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
    });
    if(operation==='print'){
     if(photosToPrint.length){
-     if(!await run('print',{id,...photoOutput,fileSelection:photosToPrint,skipAutoMessages},'Photo print job submitted to '+printer+'. Check Print Queue for status.'))return;
+     await window.bloom.call('print',{id,...photoOutput,fileSelection:photosToPrint,skipAutoMessages});
      localStorage.setItem('lastPhotoPrinter',printer);
     }
    }
    else if(!await run('savePrintPdf',{id,...photoOutput},'Photo sheets saved as a PDF.'))return;
    if(includePdfs&&pdfsToPrint.length){
-    const pdfOperation=isPdfPrinter(pdfOutput.printer)?'savePrintPdf':'print';
-    await run(pdfOperation,{id,...pdfOutput,fileSelection:pdfsToPrint,...(pdfOperation==='print'&&{skipAutoMessages})},pdfOperation==='print'?'PDFs sent under the same order.':'Prepared PDF document layout saved');
+    await window.bloom.call('print',{id,...pdfOutput,fileSelection:pdfsToPrint,skipAutoMessages,fastStart:true});
    }
-  }catch(e){error(e)}finally{
-   try{if(created){await refresh();state.set({job:created})}}catch(e){error(e)}
+   if(operation==='print')printResult(destinations,'Order '+id+' was accepted by Windows.');
+  }catch(e){
+   if(operation==='print')printResult(destinations,e instanceof Error?e.message:String(e),true);
+   error(e)
+  }finally{
+   try{await refresh();if(created)state.set({job:created})}catch(e){error(e)}
    finally{submitting.current=false;setBusy(false)}
   }
  }
@@ -526,10 +533,11 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  else if(!pdfReady)printHint='Reading the selected PDFs...';
  else if(!pricingReady)printHint=pricingError?'Shop prices could not be loaded.':'Loading shop prices...';
  else if(addedPhotos&&!completeSelection)printHint='Select every order file to add new photos.';
- else if(!exportPrinter&&printerProblem)printHint=printerProblem+(capabilities&&!capabilities.colour&&outputColour?' Select Black & white.':'');
+ else if(printerProblem)printHint=printerProblem+(capabilities&&!capabilities.colour&&outputColour?' Select Black & white.':'');
  else if(!exportPrinter&&!photosToPrint.length&&!pdfsToPrint.length)printHint='The selected files have already been submitted.';
  else if(!exportPrinter&&capabilityError&&driverFallback)printHint='Printer settings unavailable. Printing with the selected margins.';
  else if(!exportPrinter&&monochromePrinter&&!printHint)printHint='This printer prints photos in black & white.';
+ const unavailable=printBlocked||!photosToPrint.length&&!pdfsToPrint.length;
  const printButton=<div className="stack photo-print-action">
   {!exportPrinter&&messageCustomer&&<SkipAutoMessages value={skipAutoMessages} change={setSkipAutoMessages} disabled={busy}/>}
   <label>Print type<select value={printProducts.find(product=>product.media===media&&product.paper===paper)?.label??''} disabled={busy} onChange={e=>{
@@ -539,8 +547,8 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
   }}><option value="">Default photo printing</option>{printProducts.map(product=><option key={product.label}>{product.label}</option>)}</select></label>
   <label>Copies of finished layout<select value={layoutCopies} disabled={busy} onChange={e=>setLayoutCopies(Number(e.target.value))}>{Array.from({length:100},(_,index)=><option key={index}>{index+1}</option>)}</select></label>
   <div className="actions"><PrinterPropertiesButton printer={printer} disabled={busy} onClose={()=>setCapabilityAttempt(attempt=>attempt+1)}/>
-  <Button disabled={exportPrinter?exportBlocked:printBlocked||!photosToPrint.length&&!pdfsToPrint.length} aria-busy={busy}
-   onClick={()=>void submitPhotos(exportPrinter?'savePrintPdf':'print',true)}><Printer size={16}/> {busy?'Working...':exportPrinter?'Save PDF':'Print Now'}</Button></div>
+  <Button disabled={busy} data-blocked={unavailable} aria-busy={busy}
+   onClick={()=>unavailable?explainPrintBlock(printer,printHint||'Check the selected photos and print settings.'):void submitPhotos('print',true)}><Printer size={16}/> {busy?'Working...':'Print Now'}</Button></div>
   {printHint&&<small role="status">{printHint}</small>}
  </div>;
  const monoSelected=selected.length>0&&selected.every(id=>photoItems[id].ink==='mono'||photoItems[id].ink==='inherit'&&!colour);
@@ -552,7 +560,8 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  }}>Black &amp; white</Button>;
  const relatedPdfs=data.attachments.filter(file=>file.status==='Ready'&&file.mime==='application/pdf'&&file.customer_id===(active?active.customer_id:customer==='walk-in'?null:customer)&&(!active||active.files.includes(file.id)));
  const pdfChoices=relatedPdfs.map(file=><label className="check" key={file.id}><input type="checkbox" disabled={busy||!extraPdfs.includes(file.id)&&selected.length+extraPdfs.length>=40} checked={extraPdfs.includes(file.id)} onChange={e=>setExtraPdfs(ids=>e.target.checked?[...ids,file.id]:ids.filter(id=>id!==file.id))}/>{file.name}</label>);
- const printerControl=<label>Printer<PrinterSelect value={printer} change={setPrinter} labelOutput/></label>;
+ const printerControl=<><label>Printer<PrinterSelect value={printer} change={selectPrinter} labelOutput/></label>
+  {(!printer||virtualPrinter)&&suggested&&suggested!==printer&&<Button className="secondary" disabled={busy} onClick={()=>selectPrinter(suggested)}>Use {suggested}</Button>}</>;
  const sidesControl=<label>Print sides<select value={duplex} onChange={e=>setDuplex(e.target.value as typeof duplex)}>
   <DuplexOptions/>
  </select></label>;
@@ -638,11 +647,10 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
    </div>
   </details>
  </Panel>
- <Panel className="stack photo-review-panel">
-  <div className="panel-head">
-   <h2>Print preview</h2>
-   {plan&&<small>{paper} / {photoQuote?.requestedPrints??plan.photoCount} prints / {sheets} {sheets===1?'sheet':'sheets'}</small>}
-  </div>
+ <Panel className="photo-review-panel">
+  <div className="stack photo-live-controls" onChangeCapture={()=>setOriginal('')}>
+  <h2>Print settings</h2>
+
   <fieldset className="form-grid photo-quick-print-settings" disabled={busy}>
    {printerControl}
    {sidesControl}
@@ -746,7 +754,12 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
    </div>
   </div>
   {selected.length>0&&chargeFields}
-  <div className="photo-preview-display">
+  </div>
+  <div className="stack photo-preview-display live-sheet">
+  <div className="panel-head">
+   <h2>Print preview</h2>
+   {plan&&<small>{paper} / {photoQuote?.requestedPrints??plan.photoCount} prints / {sheets} {sheets===1?'sheet':'sheets'}</small>}
+  </div>
    {editorOpen||settingsOpen?null:selected.includes(original)?<DocumentPreview key={original} id={original}/>:photoPreview}
    {!plan&&!problem&&<div className="photo-preview-empty"><Images size={30}/><p role="status">{selected.length?'Preparing your preview…':'Tick the photos you want to print.'}</p></div>}
    {problem&&<p role="alert">{problem}</p>}

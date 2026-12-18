@@ -79,7 +79,7 @@ export function BackupPage(){
  const {run}=useData();
  return <Panel className="stack backup-panel"><div className="section-icon"><Archive size={21}/></div><h2>Back up this workspace</h2><p>Save a copy of your SQLite database and document files to a folder you choose.</p><div className="actions"><Button onClick={()=>void run('backup',null)}>Save backup</Button></div></Panel>;
 }
-const settingsSections=['General','Printers & Printing','Paper Sizes & Print Presets','Print Pricing','WhatsApp Connection','Automatic Replies','Customer & Order Settings','Notifications','Data & Backup','Appearance','Help & Support','About BloomConnect'];
+const settingsSections=['General','Printers & Printing','Paper Sizes & Print Presets','Print Pricing','WhatsApp Connection','Automatic Replies','Customer & Order Settings','Notifications','Data & Backup','Help & Support','About BloomConnect'];
 const rateFields=[['mono','One-sided black & white'],['colour','One-sided colour'],['duplexMono','Double-sided black & white'],['duplexColour','Double-sided colour']] as const;
 type SheetRates=Partial<Record<typeof rateFields[number][0],number>>&{samePrice?:boolean};
 function SheetRateFields({label,rates,fallback,change,hint,disabled}:{
@@ -112,7 +112,7 @@ function PaperPrices({draft,update}:{draft:Input<'setup'>;update:(value:Partial<
 }
 export function Settings(){
  const {data,run,printers,refresh,error}=useData(),[draft,setDraft]=useState(data.settings!),[section,select]=useState('General');
- const {dark,set}=useWorkspace();
+ const {set}=useWorkspace();
  const update=(v:Partial<typeof draft>)=>setDraft({...draft,...v});
  const go=(view:string)=>set({view,search:'',...(view==='Print Studio'?{job:''}:{})});
  const notifications=data.activity.filter(item=>item.kind==='Operator notification').slice(0,8);
@@ -127,7 +127,6 @@ export function Settings(){
  else if(section==='Customer & Order Settings')content=<Panel className="stack"><h2>{section}</h2><p>Manage customer records, print orders and payment information from their existing pages.</p><div className="actions">{['Customers','Orders','Payments'].map(view=><Button key={view} className="secondary" onClick={()=>go(view)}>{view}</Button>)}</div></Panel>;
  else content=<div className="stack"><Panel><form className="stack settings-form" onSubmit={e=>{e.preventDefault();if(editable)void run('setup',draft,'Settings saved')}}><h2>{section}</h2>
  {section==='General'&&<><label>Shop name<input required maxLength={160} value={draft.shop} onChange={e=>update({shop:e.target.value})}/></label><Language draft={draft} update={update}/></>}
- {section==='Appearance'&&<label className="check"><input type="checkbox" role="switch" checked={dark} onChange={e=>set({dark:e.target.checked})}/> Dark theme</label>}
  {section==='Printers & Printing'&&<>
   <label>Default printer<PrinterSelect value={draft.printer} change={printer=>update({printer})}/></label>
   {(!printers.length||draft.printer&&!printers.some(printer=>printer.name===draft.printer))&&

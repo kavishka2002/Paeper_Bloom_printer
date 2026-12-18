@@ -114,6 +114,10 @@ async function checkWorkflow(){
     }
     if(op==='print'){
      window.attempts.push(input);
+     if(input.id==='order-2'&&input.fileSelection){
+      const meter=document.querySelector('.pdf-print-progress:popover-open');
+      (window.printMeters??=[]).push([meter?.querySelector('strong')?.textContent,meter?.querySelector('progress')?.max]);
+     }
      if(window.attempts.length===1||input.fileSelection?.[0]==='second'&&window.attempts.length===4)throw new Error('Printer stopped during test');
      data.queue.unshift({id:'queue-'+window.attempts.length,job_id:input.id,printer:input.printer,created:new Date().toISOString(),status:'Submitted',settings:JSON.stringify(input)});
      return {entry:'queue-1'};
@@ -185,15 +189,22 @@ async function checkWorkflow(){
   async function click(label,scope='main'){
    step='Click '+label;
    const ready=await page.waitForFunction((root,text)=>[...document.querySelectorAll(root+' button')].find(
-    button=>button.textContent.trim()===text&&!button.disabled&&button.getClientRects().length),{},scope,label);
+    button=>button.textContent.trim()===text&&!button.disabled&&button.dataset.blocked!=='true'&&button.getClientRects().length),{},scope,label);
    await ready.evaluate(button=>button.click());
    await ready.dispose();
+   if(['Print Now','Print remaining PDFs'].includes(label)){
+    await page.waitForSelector('dialog.print-result[open]');
+    const result=await page.$eval('dialog.print-result',node=>node.innerText);
+    assert.match(result,/Print failed|Print submitted successfully/);
+    if(result.includes('Printer stopped'))assert.match(result,/Print failed/);
+    await page.click('dialog.print-result button');
+   }
   }
   async function selectCopierInPhotoPreview(){
    await click('Review nearby photos (2 photos)');
    const printerSelect='.photo-quick-print-settings select[aria-label="Printer"]';
    await page.waitForSelector(printerSelect);
-   assert.equal(await page.$eval(printerSelect,select=>select.value),'Microsoft Print to PDF');
+   assert.equal(await page.$eval(printerSelect,select=>select.value),'TOSHIBA e-STUDIO257');
    await page.select(printerSelect,'Samsung SCX-6545X Series PS');
    await click('1','.photo-quick-layout');
    await page.waitForFunction(()=>{
@@ -240,8 +251,13 @@ async function checkWorkflow(){
   assert.equal(await page.$eval('.quick-pdf-sizing select',node=>node.value),'4');
   await page.click('.quick-pdf-sizing summary');
   await page.select('.document-print-settings select[aria-label="Paper"]','A3');
-  await page.waitForFunction(()=>document.querySelector('.print-sticky-actions button[type=submit]').disabled);
+  await page.waitForFunction(()=>document.querySelector('.print-sticky-actions button[type=submit]').dataset.blocked==='true');
   assert.equal(await page.$eval('.print-sticky-actions button[type=submit]',node=>node.textContent.trim()),'Print Now');
+  await page.click('.print-sticky-actions button[type=submit]');
+  await page.waitForSelector('dialog.print-result[open][aria-label="Cannot print yet"]');
+  assert.match(await page.$eval('dialog.print-result p',node=>node.innerText),/paper|A3/i);
+  assert.equal(await page.evaluate(()=>window.orders.length),0);
+  await page.click('dialog.print-result button');
   await page.select('.document-print-settings select[aria-label="Paper"]','A4');
   await click('Print Now');
   await page.waitForFunction(()=>window.friendly?.includes('Printer stopped'));
@@ -272,11 +288,18 @@ async function checkWorkflow(){
   const batch='dialog[aria-label="Customer PDF batch"]';
   await page.evaluate(()=>window.setPhysicalPrinter(false));
   await click('Open Windows printer settings',batch);
+  assert.equal(await page.$eval(batch+' select[aria-label="Output printer"]',select=>select.value),'');
   assert.equal(await page.evaluate(()=>window.printerSettingsOpened),1);
   assert.equal(await page.evaluate(()=>window.attempts.length),2);
   await page.evaluate(()=>window.setPhysicalPrinter(true));
   await page.waitForFunction(selector=>[...document.querySelector(selector+' select[aria-label="Output printer"]').options].some(option=>option.value==='TOSHIBA e-STUDIO257'),{},batch);
-  assert.equal(await page.$eval(batch+' select[aria-label="Output printer"]',select=>select.value),'Microsoft Print to PDF');
+  assert.equal(await page.$eval(batch+' select[aria-label="Output printer"]',select=>select.value),'TOSHIBA e-STUDIO257');
+  await page.select(batch+' select[aria-label="Output printer"]','Microsoft Print to PDF');
+  await page.$$eval(batch+' button',buttons=>buttons.find(button=>button.textContent.trim()==='Print Now').click());
+  await page.waitForSelector('dialog.print-result[open]');
+  assert.match(await page.$eval('dialog.print-result',node=>node.innerText),/Microsoft Print to PDF[\s\S]*paper printer/);
+  assert.equal(await page.evaluate(()=>window.exports.length),0);
+  await page.click('dialog.print-result button');
   await click('Printer properties',batch);
   assert.deepEqual(await page.evaluate(()=>window.printerDialogRequest),{printer:'Microsoft Print to PDF',kind:'properties'});
   await page.select(batch+' select[aria-label="Output printer"]','TOSHIBA e-STUDIO257');
@@ -354,6 +377,8 @@ async function checkWorkflow(){
   await page.type(batch+' .print-estimate label:nth-child(2) input','5');
   await page.waitForFunction(selector=>document.querySelector(selector+' .total strong')?.textContent==='LKR 110.00',{},batch);
   await click('Print Now',batch);
+  assert.deepEqual(await page.evaluate(()=>window.printMeters.slice(0,2)),[['Preparing PDF 1 of 2 · 0 queued',2],['Preparing PDF 2 of 2 · 1 queued',2]]);
+  assert.equal(await page.$('.pdf-print-progress'),null);
   await click('Print remaining PDFs',batch);
   await page.waitForFunction(()=>window.attempts.length===5);
   await click('View or send combined bill',batch);
@@ -367,11 +392,13 @@ async function checkWorkflow(){
   await click('Send on WhatsApp','dialog[aria-label="Bill order-2"]');
   const [reply]=await page.evaluate(()=>window.replies);
   assert.equal(reply.id,'customer');
-  assert.match(reply.text,/fixture\.pdf\s+second\.pdf\s+Total/);
+  assert.match(reply.text,/fixture\.pdf\s+second\.pdf\s+\*Total/);
+  assert.doesNotMatch(reply.text,/Paid|Balance/);
   assert.ok(reply.text.includes('Total LKR 110.00'));
   await page.click('dialog[aria-label="Bill order-2"] button[aria-label="Close details"]');
   await page.select(batch+' select[aria-label="Output printer"]','Microsoft Print to PDF');
-  await click('Save PDF',batch);
+  await page.$eval(batch+' details summary',node=>[...node.closest('dialog').querySelectorAll('summary')].find(item=>item.textContent==='Export options').click());
+  await click('Save prepared PDFs',batch);
   await page.waitForFunction(()=>window.exports.length===2);
   assert.ok(await page.evaluate(()=>window.exports.every(input=>input.printer==='Microsoft Print to PDF')));
   await page.click(batch+' button[aria-label="Close details"]');
@@ -534,14 +561,14 @@ async function checkWorkflow(){
   assert.deepEqual(await page.evaluate(()=>[window.attempts.at(-1).booklet,window.attempts.at(-1).duplex,window.exports.length]),[true,'shortEdge',exportCount]);
   await page.click(batch+' button[aria-label="Close details"]');
   await page.evaluate(()=>window.openBulkChat());
-  await click('Review received PDFs (2)');
+  await click('Print latest PDFs (2)');
   await page.waitForSelector(batch+' select[aria-label="Output printer"]');
   assert.equal(await page.$$eval(batch+' .studio-files input[type=checkbox]:checked',inputs=>inputs.length),2);
   await page.select(batch+' select[aria-label="Output printer"]','TOSHIBA e-STUDIO257');
   const beforeBulk=await page.evaluate(()=>window.attempts.length);
   await click('Print Now',batch);
-  await page.waitForFunction(count=>window.attempts.length===count+2,{},beforeBulk);
-  assert.deepEqual(await page.evaluate(count=>window.attempts.slice(count).map(attempt=>attempt.fileSelection),beforeBulk),[['bulk-b'],['bulk-a']]);
+  await page.waitForFunction(count=>window.attempts.length===count+1,{},beforeBulk);
+  assert.deepEqual(await page.evaluate(count=>window.attempts.slice(count).map(attempt=>attempt.fileSelection),beforeBulk),[['bulk-b','bulk-a']]);
   await page.waitForFunction(selector=>document.querySelector(selector)?.innerText.includes('2 PDFs sent to the print queue'),{},batch);
   await page.click(batch+' button[aria-label="Close details"]');
   await page.evaluate(()=>window.openHistoryDownload());
@@ -576,6 +603,43 @@ async function checkWorkflow(){
   assert.equal(await page.$('.print-sticky-actions textarea'),null);
   await click('Print Now');
   await page.waitForFunction(()=>window.attempts[0]?.nup===6&&window.attempts[0]?.copies===6&&window.attempts[0]?.skipAutoMessages===true);
+  await page.reload();
+  await page.waitForFunction(()=>typeof window.navigate==='function');
+  await page.evaluate(()=>window.navigate('WhatsApp'));
+  await page.waitForSelector('.chat-message-file');
+  await page.waitForFunction(()=>[...document.querySelectorAll('.chat-message-file')].some(n=>n.innerText.includes('Print PDF')&&n.innerText.includes('Ticket Numbering')));
+  await page.evaluate(()=>[...document.querySelectorAll('.chat-message-file')].find(n=>n.innerText.includes('Print PDF')).querySelector('button:has(.lucide-ticket)').click());
+  await page.waitForSelector('.ticket-art');
+  assert.equal(await page.$$eval('select[aria-label="Artwork page"] option',nodes=>nodes.length),8);
+  await page.select('select[aria-label="Artwork page"]','2');
+  await page.waitForFunction(()=>document.querySelector('select[aria-label="Artwork page"]')?.value==='2');
+  await click('Preview','.ticket-tool');
+  await page.waitForSelector('canvas[aria-label="Numbered sheet preview"]');
+  await click('Save As','.ticket-tool');
+  await page.waitForFunction(()=>window.savedStudioOutput?.format==='pdf');
+  await page.reload();
+  await page.waitForFunction(()=>typeof window.navigate==='function');
+  await page.evaluate(()=>window.navigate('WhatsApp'));
+  await page.waitForFunction(()=>[...document.querySelectorAll('.chat-message-file')].some(n=>n.innerText.includes('Print photo')));
+  await page.evaluate(()=>[...document.querySelectorAll('.chat-message-file')].find(n=>n.innerText.includes('Print photo')).querySelector('button:has(.lucide-ticket)').click());
+  await page.waitForSelector('.ticket-art');
+  assert.match(await page.$eval('.ticket-summary',node=>node.textContent),/100 tickets.*34 pages/);
+  await click('Preview','.ticket-tool');
+  await page.waitForSelector('canvas[aria-label="Numbered sheet preview"]');
+  await click('Next','.ticket-tool');
+  await page.waitForFunction(()=>document.body.innerText.includes('Sheet 2 of 34'));
+  await click('Last','.ticket-tool');
+  await page.waitForFunction(()=>document.body.innerText.includes('Sheet 34 of 34'));
+  await page.$eval('.ticket-fields select option[value="two"]',option=>{
+   option.parentElement.value='two';option.parentElement.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  await page.waitForFunction(()=>document.querySelector('.ticket-summary')?.textContent.includes('50 pages'));
+  await click('Save As','.ticket-tool');
+  await page.waitForFunction(()=>window.savedStudioOutput?.format==='pdf'&&window.savedStudioOutput?.name==='Tickets-1-100');
+  await click('Print','.ticket-tool');
+  await page.waitForSelector('dialog[open][aria-label="PDF Print Preview"]');
+  assert.equal(await page.evaluate(()=>window.studioPrintOutput.length===window.savedStudioOutput.length),true);
+  console.log('WhatsApp PDF page selection, photo, 100 tickets, preview navigation, PDF save and print handoff passed.');
   const duplexFixture=new URL(page.url());
   duplexFixture.searchParams.set('duplex-test','1');
   await page.goto(duplexFixture.href);

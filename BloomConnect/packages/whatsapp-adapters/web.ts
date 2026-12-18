@@ -1,6 +1,6 @@
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Client, LocalAuth, type Chat, type Contact, type Message} from 'whatsapp-web.js';
 import QRCode from 'qrcode';
@@ -83,6 +83,9 @@ function findBrowser(){
   return browser;
 }
 
+export function isWebMedia(kind:string){
+  return ['image','document','video','audio','ptt','sticker'].includes(kind);
+}
 export function isWhatsAppSystemMessage(kind:string){
   return ['notification','notification_template','e2e_notification','gp2','protocol','revoked'].includes(kind);
 }
@@ -238,7 +241,7 @@ export class WebAdapter {
     const client=new Client({
       authStrategy:this.auth,
       authTimeoutMs:60_000,
-      puppeteer:{browserWSEndpoint:browser.wsEndpoint()},
+      puppeteer:{browserWSEndpoint:browser.wsEndpoint(),protocolTimeout:31*60_000},
       // The upstream runtime accepts false to retain the browser's native identity.
       userAgent:false as unknown as string,
 
@@ -255,7 +258,21 @@ export class WebAdapter {
       page.goto=async(url,options)=>{
         page.goto=goto;
         if(!/^https:\/\/web\.whatsapp\.com\/?$/.test(url))return goto.call(page,url,options);
-        const result=await goto.call(page,url,{...options,waitUntil:'domcontentloaded',timeout:40_000});
+        // On the native login route the canvas can appear before DOMContentLoaded.
+        // Start the existing QR observer as soon as the main frame commits that route.
+        let loginStarted=false;
+        const observeLogin=()=>{
+          if(loginStarted||this.stopped||!/^https:\/\/web\.whatsapp\.com\/login\/?(?:[?#]|$)/.test(page.url()))return;
+          loginStarted=true;
+          void (client as Client&{inject:()=>Promise<void>}).inject().catch(error=>{
+            this.callbacks.diagnostic('Early login observer failed',errorStack(error));
+          });
+        };
+        page.on('framenavigated',observeLogin);
+        const result=await goto.call(page,url,{...options,waitUntil:'domcontentloaded',timeout:40_000})
+          .finally(()=>page.off('framenavigated',observeLogin));
+        // The native login route does not load the signed-in WhatsApp runtime.
+        if(/^https:\/\/web\.whatsapp\.com\/login\/?(?:[?#]|$)/.test(page.url?.()??''))return result;
         const ready=await page.waitForFunction(()=>{
           const app=window as Window&{Debug?:{VERSION?:string};require?:unknown};
           return /^\/login\/?$/.test(location.pathname)||Boolean(app.Debug?.VERSION&&typeof app.require==='function');
@@ -369,7 +386,7 @@ export class WebAdapter {
     client.on('disconnected',()=>{
       clearTimeout(this.connectionWatch);
       this.connectionWatch=undefined;
-      const shouldRetry=this.hasBeenReady;
+      const shouldRetry=this.hasBeenReady||this.authenticated;
       this.hasBeenReady=false;
       clearTimeout(this.startupTimer);
       this.stopQrTimers();
@@ -429,7 +446,7 @@ export class WebAdapter {
         previous=result;
         this.publishQr(Promise.resolve(result),'login page');
       }
-      await new Promise(resolve=>setTimeout(resolve,250));
+      await new Promise(resolve=>setTimeout(resolve,previous?300:50));
     }
   }
   private supportCurrentQrLogin(client:Client){
@@ -468,7 +485,7 @@ export class WebAdapter {
       })().catch(error=>{
         if(this.stopped)return;
         this.callbacks.diagnostic('QR login failed',errorStack(error));
-        this.callbacks.offline('WhatsApp Web could not finish linking: '+errorDetail(error));
+        this.callbacks.offline('WhatsApp Web could not finish linking: '+errorDetail(error),/timeout|network|closed|ERR_/i.test(String(error)));
       }).finally(()=>{login=undefined});
     };
     this.startupStage='WhatsApp Web navigation';
@@ -490,7 +507,7 @@ export class WebAdapter {
         userDataDir:this.profile,
         headless:true,
         timeout:30000,
-        protocolTimeout:120000,
+        protocolTimeout:31*60_000,
         args:[
           '--no-sandbox',
           '--disable-setuid-sandbox',
@@ -548,6 +565,7 @@ export class WebAdapter {
       if(this.stopped)await this.closeBrowserOnce();
     }
   }
+  isBrowserOffline(){return !this.browser?.isConnected()||this.client?.pupPage?.isClosed?.()===true}
   private isDirect(chat:string){return /^\d+@(?:c\.us|lid|s\.whatsapp\.net)$/.test(chat)}
   private async identity(chat:string,contact?:Contact|Promise<Contact|undefined>,name?:string):Promise<Identity>{
     const knownPhone=phoneFromChat(chat)||this.phonesByLid.get(chat)||'';
@@ -582,13 +600,13 @@ export class WebAdapter {
     if(isWhatsAppSystemMessage(kind)||kind==='ciphertext')return;
     const raw=msg.rawData as {filename?:unknown;caption?:unknown}|undefined;
     const rawName=raw?.filename;
-    const file=(kind==='image'||kind==='document')
-      ?{remote:id,name:typeof rawName==='string'&&rawName?rawName:kind==='image'?'WhatsApp image':'WhatsApp document'}:undefined;
+    const file=isWebMedia(kind)||msg.hasMedia
+      ?{remote:id,name:typeof rawName==='string'&&rawName?rawName:kind==='image'?'WhatsApp image':kind==='video'?'WhatsApp video.mp4':kind==='ptt'?'Voice message.ogg':kind==='audio'?'WhatsApp audio':kind==='sticker'?'Sticker.webp':'WhatsApp document'}:undefined;
     if(file&&msg.hasMedia&&'downloadMediaStream' in msg){
       this.incoming.set(id,msg as Message);
       if(this.incoming.size>250)this.incoming.delete(this.incoming.keys().next().value!);
     }
-    const text=kind==='album'?'':file&&!msg.hasMedia?(typeof raw?.caption==='string'?raw.caption:''):msg.body??'';
+    const text=kind==='album'?'':file?(typeof raw?.caption==='string'?raw.caption:msg.hasMedia?msg.body??'':''):msg.body??'';
     return {...identity,id,kind,text,created:new Date(timestamp*1000).toISOString(),outgoing:msg.fromMe,albumId:albumParentId(raw),file};
   }
   async syncCachedMessages(needsImport:(message:MessageFields)=>boolean,consume:(messages:WebMessage[])=>void){
@@ -640,7 +658,7 @@ export class WebAdapter {
       const normalized=batch.filter(message=>message!==undefined);
       if(normalized.length)consume(normalized);
       for(const msg of candidates){
-        if(msg.hasMedia||(msg.type!=='image'&&msg.type!=='document'))this.checkedCachedIds.add(msg.id._serialized);
+        if(msg.hasMedia||!isWebMedia(msg.type))this.checkedCachedIds.add(msg.id._serialized);
       }
     }
     while(this.checkedCachedIds.size>20_000)this.checkedCachedIds.delete(this.checkedCachedIds.values().next().value!);
@@ -655,6 +673,17 @@ export class WebAdapter {
     const last=chat.lastMessage;
     if(last&&!messages.some(message=>message.id?._serialized===last.id?._serialized))messages.push(last);
     return {messages,partial};
+  }
+  async profilePhoto(aliases:string[],phone:string){
+    const client=this.client;
+    if(!client||!this.ready||this.stopped)return null;
+    const candidates=[this.chats.get(phone),...aliases,phone&&phone+'@c.us'];
+    for(const id of new Set(candidates)){
+      if(!id||!this.isDirect(id))continue;
+      const url=await historyWithin(client.getProfilePicUrl(id),3500).catch(()=>undefined);
+      if(url)return url;
+    }
+    return null;
   }
   async syncChat(knownChats:string[],phone:string){
     if(!this.ready||this.stopped)throw new Error('Connect WhatsApp Web before loading documents.');
@@ -724,19 +753,55 @@ export class WebAdapter {
         imported+=messages.length;
       }
     };
-    for(let i=0;i<chats.length;i+=4){
-      if(!this.ready||this.stopped)throw new Error('WhatsApp Web disconnected during chat sync.');
-      const results=await Promise.allSettled(chats.slice(i,i+4).map(sync));
-      failed+=results.filter(result=>result.status==='rejected').length;
-    }
+    // A slow chat must not hold up the next three conversations.
+    let next=0;
+    const worker=async()=>{
+      while(next<chats.length){
+        if(!this.ready||this.stopped)throw new Error('WhatsApp Web disconnected during chat sync.');
+        const chat=chats[next++];
+        try{await sync(chat)}catch{failed++}
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(4,chats.length)},worker));
     return {chats:chats.length,failed,imported};
   }
-  async download(id:string,signal:AbortSignal){
+  private async recoverPhoto(client:Client,id:string){
+    // Some album entries lose directPath while WhatsApp still holds the full image.
+    // Never substitute a preview, a neighbouring album item or an unrelated chat's image.
+    const recovered=await client.pupPage?.evaluate(async key=>{
+      type Photo={id?:{_serialized?:string;$1?:string};type?:string;size?:number;filehash?:string;isViewOnce?:boolean;
+        mediaObject?:{filehash?:string;mediaBlob?:{forceToBlob:()=>Blob}}};
+      type Collection={get:(id:string)=>Photo|undefined;getMessagesById:(ids:string[])=>Promise<{messages?:Photo[]}>};
+      const runtime=window as unknown as {
+        require:(name:string)=>{Msg:Collection;InMemoryMediaBlobCache?:{get:(hash:string)=>Blob|undefined}};
+        WWebJS:{resolveMediaBlob:(id:string)=>Promise<{blob:Blob}|null>;arrayBufferToBase64Async:(bytes:ArrayBuffer)=>Promise<string>};
+      };
+      const collection=runtime.require('WAWebCollections').Msg;
+      const msg=collection.get(key)??(await collection.getMessagesById([key]))?.messages?.[0];
+      if(!msg||msg.type!=='image'||msg.isViewOnce||(msg.id?._serialized??msg.id?.$1)!==key)return;
+      const hash=msg.filehash||msg.mediaObject?.filehash;
+      let blob:Blob|undefined;
+      if(hash){
+        try{blob=runtime.require('WAWebMediaInMemoryBlobCache').InMemoryMediaBlobCache?.get(hash)}catch{}
+      }
+      if(!blob)blob=await msg.mediaObject?.mediaBlob?.forceToBlob();
+      if(!blob)blob=(await runtime.WWebJS.resolveMediaBlob(key))?.blob;
+      if(!blob?.size||blob.size>16*1024**2||Number(msg.size)>0&&Number(msg.size)!==blob.size)return;
+      if(!hash&&!Number(msg.size))return;
+      return {data:await runtime.WWebJS.arrayBufferToBase64Async(await blob.arrayBuffer()),hash,size:blob.size};
+    },id);
+    if(!recovered)return;
+    const bytes=Buffer.from(recovered.data,'base64');
+    if(bytes.length!==recovered.size)return;
+    if(recovered.hash&&!createHash('sha256').update(bytes).digest().equals(Buffer.from(recovered.hash,'base64')))return;
+    return {stream:(async function*(){yield bytes})(),size:bytes.length};
+  }
+  async download(id:string,signal:AbortSignal,photo=false){
     signal.throwIfAborted();
     if(!this.ready)throw new Error('WhatsApp Web is offline.');
     const cached=this.incoming.get(id);
     this.incoming.delete(id);
-    const startup=AbortSignal.any([signal,AbortSignal.timeout(30_000)]);
+    const startup=AbortSignal.any([signal,AbortSignal.timeout(30*60_000)]);
     let release=()=>{};
     const interrupted=new Promise<never>((_,reject)=>{
       const abort=()=>reject(signal.aborted?signal.reason:new Error('WhatsApp Web took too long to start the attachment download.'));
@@ -750,19 +815,43 @@ export class WebAdapter {
         if(pause)await Promise.race([interrupted,delay(pause,undefined,{signal:startup})]);
         try{
           const msg=!pause&&cached?.hasMedia?cached:await Promise.race([client.getMessageById(id),interrupted]);
-          if(!msg?.hasMedia)continue;
-          const request=msg.downloadMediaStream({chunkSize:2*1024*1024}).then(media=>{
-            if(startup.aborted){
-              media?.stream.destroy();
-              return undefined;
+          if(msg?.hasMedia){
+            const request=msg.downloadMediaStream({chunkSize:2*1024*1024}).then(media=>{
+              if(startup.aborted){
+                media?.stream.destroy();
+                return undefined;
+              }
+              return media;
+            });
+            const media=await Promise.race([request,interrupted]);
+            if(media){
+              const size=Number(media.filesize);
+              const stream=media.stream;
+              // The browser has the blob. Release stalled transfers for automatic retry.
+              async function* chunks(){
+                const idle=setTimeout(()=>stream.destroy(new Error('WhatsApp stopped sending attachment data.')),90_000).unref();
+                try{
+                  for await(const chunk of stream as AsyncIterable<Uint8Array>){
+                    idle.refresh();
+                    yield chunk;
+                  }
+                }finally{clearTimeout(idle);stream.destroy()}
+              }
+              return {stream:chunks(),size:Number.isSafeInteger(size)&&size>0?size:undefined};
             }
-            return media;
-          });
-          const media=await Promise.race([request,interrupted]);
-          if(media)return {stream:media.stream as AsyncIterable<Uint8Array>,size:typeof media.filesize==='number'&&Number.isSafeInteger(media.filesize)&&media.filesize>0?media.filesize:undefined};
+          }
         }catch(error){
           if(startup.aborted)throw error;
           lastError=error;
+        }
+        if(photo&&(pause===0||pause===5000)){
+          try{
+            const recovered=await Promise.race([this.recoverPhoto(client,id),interrupted]);
+            if(recovered)return recovered;
+          }catch(error){
+            if(startup.aborted)throw error;
+            lastError=error;
+          }
         }
       }
       throw new Error('WhatsApp Web did not return the attachment. Retry while WhatsApp is connected.',{cause:lastError});

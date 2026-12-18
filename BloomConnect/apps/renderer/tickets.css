@@ -1,0 +1,10 @@
+.ticket-layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;align-items:start}
+.ticket-layout>*,.ticket-layout .panel-head strong{min-width:0;overflow-wrap:anywhere}
+.ticket-art{display:block;width:100%;margin:12px auto;background:white;cursor:crosshair;box-shadow:0 8px 28px #0003}
+.ticket-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;border:0;padding:0;margin:0;min-width:0}
+.ticket-fields label{min-width:0;display:grid;gap:6px}
+.ticket-fields input,.ticket-fields select{min-width:0;width:100%;box-sizing:border-box}
+.ticket-fields input[type=color]{height:40px;padding:4px}
+.ticket-summary{padding:14px;border-radius:10px;background:var(--soft);display:grid;gap:6px;overflow-wrap:anywhere}
+.ticket-summary strong{font:700 16px 'Courier New',monospace;color:var(--accent)}
+@media(max-width:1050px){.ticket-layout{grid-template-columns:minmax(0,1fr) 275px}}

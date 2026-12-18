@@ -64,11 +64,25 @@ class Client extends EventEmitter{
  const linked=()=>existsSync(join(root,'release-qr'));
  this.pupPage=Object.assign(new EventEmitter(),{
  goto:async(url,options)=>{
+  if(nativeLogin){
+   this.pupPage.emit('framenavigated',this.pupPage);
+   await new Promise(resolve=>setImmediate(resolve));
+   if(!this.earlyQrRead)throw new Error('Expected QR check before DOMContentLoaded');
+  }
   if(url!=='https://web.whatsapp.com/'||options.waitUntil!=='domcontentloaded'||options.timeout<=0)throw new Error('Expected bounded WhatsApp startup navigation.');
  },
  url:()=>nativeLogin&&!linked()?'https://web.whatsapp.com/login/':'https://web.whatsapp.com/',
  evaluate:async (predicate,...args)=>{
-  if(nativeLogin&&predicate.toString().includes('querySelector'))return linked()?null:'data:image/png;base64,fixture-native-qr';
+  if(args[0]==='deep-image'&&predicate.toString().includes('InMemoryMediaBlobCache')){
+   const bytes=await require('sharp')({create:{width:1,height:1,channels:3,background:'#ffffff'}}).png().toBuffer();
+   const hash=require('node:crypto').createHash('sha256').update(bytes).digest('base64');
+   const photo={type:'image',id:{_serialized:'deep-image'},size:bytes.length,filehash:hash};
+   const runtime={require:()=>({Msg:{get:key=>key==='deep-image'?photo:null},InMemoryMediaBlobCache:{get:key=>key===hash?new Blob([bytes]):null}}),
+     WWebJS:{arrayBufferToBase64Async:async buffer=>Buffer.from(buffer).toString('base64')}};
+   record('cached-photo',this.index);
+   return new Function('window','return ('+predicate.toString()+')')(runtime)(...args);
+  }
+  if(nativeLogin&&predicate.toString().includes('querySelector')){this.earlyQrRead=true;return linked()?null:'data:image/png;base64,fixture-native-qr'}
   return new Function('return ('+predicate.toString()+')')()(...args);
  },waitForFunction:async(predicate)=>{
   if(process.env.BLOOMCONNECT_TEST_WEB_AUTH_STATE_TIMEOUT==='1'&&predicate.toString().includes('WAWebSocketModel'))throw new Error('Waiting failed:60000ms exceeded');
@@ -147,10 +161,10 @@ class Client extends EventEmitter{
    return [
     {...incoming,id:{_serialized:'deep-document'},rawData:{filename:'older-notes.pdf'},timestamp:incoming.timestamp-8000},
     {...incoming,id:{_serialized:'deep-image'},type:'image',timestamp:incoming.timestamp-7000,
-     async downloadMediaStream(){
-      const image=await require('sharp')({create:{width:1,height:1,channels:3,background:'#ffffff'}}).png().toBuffer();
-      return {stream:Readable.from([image])};
-     }},
+     async downloadMediaStream(){return undefined}},
+    {...incoming,id:{_serialized:'deep-long-text'},type:'chat',hasMedia:false,body:'Long message '.repeat(600),timestamp:incoming.timestamp-6500},
+    {...incoming,id:{_serialized:'deep-archive'},type:'document',rawData:{filename:'notes.zip'},timestamp:incoming.timestamp-6400,
+     async downloadMediaStream(){return {stream:Readable.from([Buffer.from('PK\x05\x06'+'\0'.repeat(18))])}}},
     {...incoming,id:{_serialized:'deep-notification'},type:'notification_template',hasMedia:false}
    ];
   }};

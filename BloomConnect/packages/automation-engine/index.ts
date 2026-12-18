@@ -1,6 +1,6 @@
-import {maxLocalPdfBytes} from '../printing/limits';
+
 import {createReadStream} from 'node:fs';
-import {storeDownload,identifyLargeMedia,storedMediaName,removePartialDownloads} from './media-storage';
+import {mediaLimit,storeDownload,identifyLargeMedia,storedMediaName,removePartialDownloads} from './media-storage';
 import {effectivePhotoPricing,findPhotoPricing,isNamedPrintProduct,quotePhotos} from '../printing/photo-pricing';
 import {convertOfficeDocument,officeDocument,officeExtensions} from '../printing/office';
 import {Worker} from 'node:worker_threads';
@@ -13,15 +13,16 @@ import {batchPdfFileSchema} from '../printing/settings';
 import {createServer} from 'node:http';
 import {randomUUID,createHash} from 'node:crypto';
 import {readFile,writeFile,mkdir,copyFile,readdir,stat,rename,unlink} from 'node:fs/promises';
-import {join,basename} from 'node:path';
+import {join,basename,extname} from 'node:path';
 import {type SQLInputValue} from 'node:sqlite';
 import sharp from 'sharp';
 import {openDatabase} from '../database';
-import {WebAdapter,albumParentId,isWhatsAppSystemMessage,type WebMessage} from '../whatsapp-adapters/web';
+import {WebAdapter,isWebMedia,albumParentId,isWhatsAppSystemMessage,type WebMessage} from '../whatsapp-adapters/web';
 import {CloudAdapter,collect,signed,webhook} from '../whatsapp-adapters/cloud';
 import {schemas,type Attachment,type Customer,type Job,type Message,type Rule,type Snapshot,type Input,type Operation} from '../shared/contracts';
-import {notificationTemplates} from '../shared/notification-templates';
 import {billMessage} from '../shared/bill-message';
+import {notificationTemplates,silentPrintStage} from '../shared/notification-templates';
+
 
 const root=process.argv[2];
 const mediaDir=join(root,'documents');
@@ -60,23 +61,19 @@ function scanWork<T>(token:string,input:ScanWork):Promise<T>{
 }
 store.atomic(()=>{
   const rules=rows<{data:string}>('SELECT data FROM automation_rules').map(row=>JSON.parse(row.data) as Rule);
-  for(const template of notificationTemplates){
-    if(template.event!=='ready-to-print'&&template.event!=='print-queued'&&template.event!=='print-completed'&&template.event!=='pickup')continue;
-    const id='default-'+template.event;
-    const existing=rules.find(rule=>rule.id===id);
-    if(existing){
-      const legacySinhala=template.event==='print-queued'?template.si.replace('\nඇණවුම් අංකය:',' රැකියා අංකය:'):template.si;
-      const previousSinhala=legacySinhala.replace('රැකියා අංකය:', 'Job Number:');
-      const previousEnglish=template.event==='print-queued'?template.en.replace('\nOrder reference:', ' Job Number:'):template.en;
-      const oldPickup=template.event==='pickup'&&['Your order is ready for pickup. Job Number: {job_id}. Total: Rs. {total_amount}','ඔබගේ ඇණවුම ලබාගැනීමට සූදානම්. Job Number: {job_id}. මුළු මුදල: රු. {total_amount}'].includes(existing.text);
-      if(existing.trigger===template.event&&(oldPickup||[template.en,previousEnglish,legacySinhala,previousSinhala].includes(existing.text))){
-        run('UPDATE automation_rules SET data=? WHERE id=?',JSON.stringify({...existing,text:template.si}),id);
-      }
-      continue;
-    }
-    if(rules.some(rule=>rule.trigger===template.event&&rule.actions.includes('reply')))continue;
+  const template=notificationTemplates.find(item=>item.event==='print-queued')!;
+  const id='default-print-queued';
+  const existing=rules.find(rule=>rule.id===id);
+  if(!existing&&!rules.some(rule=>rule.trigger===template.event&&rule.actions.includes('reply'))){
     const rule:Rule={id,name:template.name,trigger:template.event,keyword:'',actions:['reply'],text:template.si,debounceSeconds:0,enabled:true,graph:''};
     run('INSERT INTO automation_rules VALUES (?,?)',id,JSON.stringify(rule));
+  }
+  if(!store.setting('printBillAtSubmissionV2')){
+    if(existing?.trigger===template.event){
+      run('UPDATE automation_rules SET data=? WHERE id=?',JSON.stringify({...existing,name:template.name,text:template.si,debounceSeconds:0}),id);
+    }
+    run("UPDATE notification_outbox SET status='Cancelled',error='Replaced by the print total at submission' WHERE status='Pending' AND substr(event_key,1,instr(event_key,':')-1) IN ('ready-to-print','printing-started','print-completed','pickup')");
+    store.save('printBillAtSubmissionV2',true);
   }
 });
 const interrupted=run("UPDATE print_queue SET status='Unconfirmed',error='BloomConnect restarted before submission was confirmed. Check the printer output before retrying.' WHERE status='Printing'");
@@ -98,6 +95,7 @@ let webOperation=0;
 let cloudTransition=false;
 let webRetry:ReturnType<typeof setTimeout>|undefined;
 let webRetryAttempt=0;
+let expiredLinkRetries=0;
 let shuttingDown=false;
 if(store.setting('whatsappProvider')==='web'&&!row('SELECT key FROM settings WHERE key=?','lastWebAccount')){
   const accounts=rows<{id:string}>("SELECT id FROM whatsapp_accounts WHERE id LIKE 'web:%' LIMIT 2");
@@ -121,16 +119,19 @@ let networkBusy=false;
 const inflight=new Set<string>();
 const mediaDownloads=new Map<string,{promise:Promise<void>;controller:AbortController}>();
 const downloadStatus=new Map<string,NonNullable<Attachment['download']>>();
-const queuedLiveMedia:Array<()=>void>=[];
-const queuedMedia:Array<()=>void>=[];
+// Keep one transfer slot free for a file an operator opens while history is syncing.
+const requestedMedia=new Map<string,()=>void>();
+const queuedLiveMedia=new Map<string,()=>void>();
+const queuedMedia=new Map<string,()=>void>();
 let activeMediaDownloads=0;
 function startMediaDownloads(){
-  // Leave a slot for new messages while chat history is downloading.
-  while(activeMediaDownloads<4){
-    const next=queuedLiveMedia.shift()??(activeMediaDownloads<3?queuedMedia.shift():undefined);
-    if(!next)return;
+  while(activeMediaDownloads<5){
+    const queue=requestedMedia.size?requestedMedia:activeMediaDownloads<4&&queuedLiveMedia.size?queuedLiveMedia:activeMediaDownloads<3?queuedMedia:null;
+    const item=queue?.entries().next().value;
+    if(!queue||!item)return;
+    queue.delete(item[0]);
     activeMediaDownloads++;
-    next();
+    item[1]();
   }
 }
 const printFiles=(id:string)=>rows<{attachment_id:string}>('SELECT attachment_id FROM print_job_files WHERE job_id=? ORDER BY rowid',id).map(x=>x.attachment_id);
@@ -148,10 +149,10 @@ function job(id:string){const data=row<Job>(jobQuery+' WHERE j.id=?',id);if(!dat
 for(const legacy of rows<{id:string;job_id:string;settings:string|null}>('SELECT id,job_id,settings FROM print_queue')){
  try{const settings=JSON.parse(legacy.settings??'{}');if(!settings.fileSelection)run('UPDATE print_queue SET settings=? WHERE id=?',JSON.stringify({...settings,fileSelection:printFiles(legacy.job_id)}),legacy.id)}catch{}
 }
-function allFilesConfirmed(id:string){
+function allFilesConfirmed(id:string,acceptSubmitted=false){
  const covered=new Set<string>(),observed=new Set<string>();
  for(const entry of rows<{settings:string|null;status:string}>("SELECT settings,status FROM print_queue WHERE job_id=? AND status!='Cancelled' ORDER BY created DESC,rowid DESC",id)){
-  try{for(const file of JSON.parse(entry.settings??'{}').fileSelection??[]){if(!observed.has(file)){observed.add(file);if(entry.status==='Completed')covered.add(file)}}}catch{}
+  try{for(const file of JSON.parse(entry.settings??'{}').fileSelection??[]){if(!observed.has(file)){observed.add(file);if(entry.status==='Completed'||acceptSubmitted&&entry.status==='Submitted')covered.add(file)}}}catch{}
  }
  const files=printFiles(id);return files.length>0&&files.every(file=>covered.has(file));
 }
@@ -245,8 +246,8 @@ async function identify(bytes:Buffer,name:string){
   if(office)return {...office,needsConversion:true};
   throw new Error('Import a valid PDF, supported image, Office document, or UTF-8/UTF-16 text file.');
 }
-async function saveMedia(id:string,bytes:Buffer){
-  if(bytes.length>32*1024*1024)throw new Error('The file exceeds 32 MB.');
+async function saveMedia(id:string,bytes:Buffer,studioPdf=false){
+  if(bytes.length>(studioPdf?150:32)*1024*1024)throw new Error(studioPdf?'The PDF exceeds 150 MB.':'The file exceeds 32 MB.');
   const {extension,mime,needsConversion}=await identify(bytes,row<{name:string}>('SELECT name FROM attachments WHERE id=?',id)?.name??'');
   const hash=createHash('sha256').update(bytes).digest('hex');
   const path=hash+'.'+extension;
@@ -283,14 +284,22 @@ function mediaError(error:unknown){
   if(/^(WhatsApp|Meta|Connect the original|Unexpected media|Large attachments|The attachment|Import a valid|Multi-page|The installed image)/.test(message))return message;
   return 'The attachment download was interrupted or could not be read. Retry while WhatsApp is connected.';
 }
-function receiveMedia(id:string,live=false):Promise<void>{
+function receiveMedia(id:string,live=false,requested=false):Promise<void>{
   const existing=mediaDownloads.get(id);
-  if(existing)return existing.controller.signal.aborted?existing.promise.catch(()=>{}).then(()=>receiveMedia(id,live)):existing.promise;
+  if(existing){
+    if(existing.controller.signal.aborted)return existing.promise.catch(()=>{}).then(()=>receiveMedia(id,live,requested));
+    const queued=queuedMedia.get(id)??queuedLiveMedia.get(id);
+    if((requested||live)&&queued){
+      queuedMedia.delete(id);queuedLiveMedia.delete(id);
+      (requested?requestedMedia:queuedLiveMedia).set(id,queued);startMediaDownloads();
+    }
+    return existing.promise;
+  }
   const controller=new AbortController();
   run("UPDATE attachments SET status='Pending' WHERE id=? AND remote IS NOT NULL AND status IN ('Available to download','Cancelled','Failed')",id);
   changed();
   const promise=new Promise<void>((resolve,reject)=>{
-    (live?queuedLiveMedia:queuedMedia).push(()=>{
+    (requested?requestedMedia:live?queuedLiveMedia:queuedMedia).set(id,()=>{
       void downloadMedia(id,controller.signal).finally(()=>{
         mediaDownloads.delete(id);
         activeMediaDownloads--;
@@ -305,7 +314,7 @@ function receiveMedia(id:string,live=false):Promise<void>{
 async function downloadMedia(id:string,signal:AbortSignal){
   if(signal.aborted)return;
   const a=row<Attachment&{remote:string;account_id:string}>('SELECT a.*,m.account_id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=?',id);
-  if(a&&['Ready','Needs conversion'].includes(a.status))return;
+  if(a&&['Ready','Needs conversion','Downloaded'].includes(a.status))return;
   if(a?.account_id.startsWith('web:')&&connection.status!=='Connected'&&a.account_id===store.setting('lastWebAccount'))return;
   const current=a?.account_id.startsWith('web:')?web:adapter;
   const account=current instanceof WebAdapter?current.account:current?.config.phoneId;
@@ -323,27 +332,33 @@ async function downloadMedia(id:string,signal:AbortSignal){
   let lastUpdate=0;
   try{
     await mediaRecovery;
-    const source=await current.download(a.remote,signal);
+    const photo=current instanceof WebAdapter&&a.message_id&&row<{kind:string}>('SELECT kind FROM messages WHERE id=?',a.message_id)?.kind==='image';
+    const source=await current.download(a.remote,signal,!!photo);
     const saved=await storeDownload(mediaDir,source,signal,(bytes,total)=>{
       if(Date.now()-lastUpdate<300)return;
       lastUpdate=Date.now();downloadStatus.set(id,{bytes,total});changed();
     },async(path,bytes)=>{
-      if(bytes<=32*1024*1024)return identify(await readFile(path),a.name);
-      return identifyLargeMedia(path);
+      try{
+        return bytes<=32*1024**2?await identify(await readFile(path),a.name):await identifyLargeMedia(path,a.name);
+      }catch(error){
+        if((error as NodeJS.ErrnoException).code)throw error;
+        // Keep unprintable attachments separate from preview and automation.
+        return {mime:'application/octet-stream',extension:'bin',needsConversion:false};
+      }
     });
-    run("UPDATE attachments SET mime=?,status=?,bytes=?,hash=?,path=? WHERE id=?",saved.mime,saved.needsConversion?'Needs conversion':'Ready',saved.bytes,saved.hash,saved.path,id);
+    run("UPDATE attachments SET mime=?,status=?,bytes=?,hash=?,path=? WHERE id=?",saved.mime,saved.extension==='bin'?'Downloaded':saved.needsConversion?'Needs conversion':'Ready',saved.bytes,saved.hash,saved.path,id);
     downloadStatus.delete(id);
     const retries=store.setting<Record<string,{attempt:number;due:number}>>('mediaRetries')??{};delete retries[id];store.save('mediaRetries',retries);
     const message=a.message_id?row<Message>('SELECT * FROM messages WHERE id=?',a.message_id):undefined;
     if(saved.mime==='application/pdf'&&message?.direction!=='outgoing')archiveCustomerPdf(a.customer_id,a.name,saved.path,saved.hash);
-    if(message?.status==='history'||message?.direction==='outgoing')return;
+    if(saved.extension==='bin'||message?.status==='history'||message?.direction==='outgoing')return;
     const fresh=row<Attachment>('SELECT * FROM attachments WHERE id=?',id)!;
     await automation({id,kind:'files-received',customer:a.customer_id,file:id});
     if(fresh.status==='Needs conversion')return;
     const kind=fresh.mime==='application/pdf'?'pdf':'image';
     await automation({id,kind,customer:a.customer_id,file:id});
     if(kind==='pdf')await automation({id,kind:'document',customer:a.customer_id,file:id});
-  }catch(error){if(!['Ready','Needs conversion'].includes(row<Attachment>('SELECT * FROM attachments WHERE id=?',id)?.status??'')){
+  }catch(error){if(!['Ready','Needs conversion','Downloaded'].includes(row<Attachment>('SELECT * FROM attachments WHERE id=?',id)?.status??'')){
       if(signal.aborted){run("UPDATE attachments SET status='Cancelled' WHERE id=?",id);downloadStatus.delete(id);return}
       run("UPDATE attachments SET status='Failed' WHERE id=?",id);
       downloadStatus.set(id,{bytes:0,error:mediaError(error)});
@@ -355,9 +370,14 @@ async function downloadMedia(id:string,signal:AbortSignal){
 setInterval(()=>{
  if(!['Connected','API reachable'].includes(connection.status))return;
  const retries=store.setting<Record<string,{attempt:number;due:number}>>('mediaRetries')??{};
- for(const [id,retry] of Object.entries(retries).filter(([,r])=>r.attempt<5&&r.due<=Date.now()).slice(0,3)){
+ let scheduled=0;
+ const now=Date.now();
+ for(const [id,retry] of Object.entries(retries)){
+  if(retry.attempt>=5||retry.due>now||mediaDownloads.has(id))continue;
   const record=row<{account_id:string}>('SELECT m.account_id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=?',id);
-  if(record?.account_id===(web?.account??adapter?.config.phoneId))void receiveMedia(id).catch(()=>{});
+  if(!record||record.account_id!==(web?.account??adapter?.config.phoneId))continue;
+  void receiveMedia(id).catch(()=>{});
+  if(++scheduled===3)break;
  }
 },2000).unref();
 function connectedWhatsAppAccount(){
@@ -399,11 +419,9 @@ function matches(rule:Rule,event:Event){
 async function automation(event:Event){
   const rules=automationRules();
   const matching=rules.filter(rule=>matches(rule,event));
-  const customPickup=event.kind==='pickup'&&matching.some(rule=>rule.id!=='default-pickup'&&rule.actions.includes('reply'));
-  const pickupReply=event.kind==='print-completed'&&rules.some(rule=>rule.enabled&&rule.trigger==='pickup'&&rule.actions.includes('reply'));
+  const printBill=event.kind==='print-queued';
+  const billRule=printBill?matching.find(rule=>rule.actions.includes('reply')):undefined;
   for(const rule of matching){
-    if(customPickup&&rule.id==='default-pickup')continue;
-    if(pickupReply&&rule.id==='default-print-completed')continue;
     const eventKey=event.kind+':'+event.id;
     const reservation=run("INSERT OR IGNORE INTO automation_executions VALUES (?,?,'Running',?)",rule.id,eventKey,now());
     if(!reservation.changes)continue;
@@ -419,6 +437,8 @@ async function automation(event:Event){
         if(action==='notify')store.audit('Operator notification',rule.text||rule.name);
         if(action==='label'&&event.customer)run('UPDATE customers SET tag=? WHERE id=?',rule.text.slice(0,120),event.customer);
         if(action==='reply'&&!(event.jobId&&skipsAutoMessages(event.jobId))){
+          if(silentPrintStage(event.kind))continue;
+          if(printBill&&(rule!==billRule||row("SELECT id FROM notification_outbox WHERE event_key=? LIMIT 1",eventKey)))continue;
           if(!event.customer||!rule.text)throw new Error('A customer and reply text are required.');
           const order=event.jobId?job(event.jobId):undefined;
           const values:Record<string,string>={
@@ -426,19 +446,17 @@ async function automation(event:Event){
             customer_name:row<Customer>('SELECT name FROM customers WHERE id=?',event.customer)?.name??'',
             shop_name:store.setting<Input<'setup'>>('shop')?.shop??'BloomConnect'
           };
-          let text=rule.text.replace(/\{(job_id|total_amount|customer_name|shop_name)\}/g,(_,key:string)=>values[key]);
-          if(event.kind==='pickup'&&order){
-            const config=row<{settings:string}>('SELECT settings FROM print_order_config WHERE job_id=?',order.id);
-            const pdfNames=config&&JSON.parse(config.settings).batchPdfFiles
-              ?printFiles(order.id).map(id=>row<{name:string}>('SELECT name FROM attachments WHERE id=?',id)?.name??'Document')
-              :undefined;
-            const bill=billMessage(values.shop_name,order,pdfNames);
-            const summary=text.length+bill.length+2>4096&&pdfNames?billMessage(values.shop_name,order):bill;
-            text=text.slice(0,4096-summary.length-2)+'\n\n'+summary;
+          const template=printBill&&rule.id!=='default-print-queued'?notificationTemplates.find(item=>item.event==='print-queued')!.si:rule.text;
+          let text=template.replace(/\{(job_id|total_amount|customer_name|shop_name)\}/g,(_,key:string)=>values[key]);
+          if(printBill&&order){
+            const files=rows<{name:string;mime:string}>('SELECT a.name,a.mime FROM print_job_files f JOIN attachments a ON a.id=f.attachment_id WHERE f.job_id=? ORDER BY f.rowid',order.id);
+            const kind=files.every(file=>file.mime==='application/pdf')?'PDF':files.every(file=>file.mime.startsWith('image/'))?'photo':'file';
+            const bill=billMessage(values.shop_name,order,files.map(file=>file.name),kind);
+            text=text.slice(0,4096-bill.length-2).trimEnd()+'\n\n'+bill;
           }
           const account=notificationAccount(event.customer);
           if(!account)throw new Error('This customer has no conversation with the configured WhatsApp account.');
-          const delay=(rule.debounceSeconds??0)*1000;
+          const delay=printBill?0:(rule.debounceSeconds??0)*1000;
           const due=Date.now()+delay;
           if(delay||connectedWhatsAppAccount()!==account){
             const pending=delay&&!event.jobId?row<{id:string}>("SELECT id FROM notification_outbox WHERE rule_id=? AND customer_id=? AND account_id=? AND status='Pending' AND due>? LIMIT 1",rule.id,event.customer,account,Date.now()):undefined;
@@ -470,12 +488,16 @@ async function finishConfirmedOrder(id:string){
   await automation({id,jobId:id,kind:'print-completed',customer:order.customer_id});
   await automation({id,jobId:id,kind:'pickup',customer:order.customer_id});
 }
+function attachmentName(value:string){
+  const name=basename(value),extension=extname(name).slice(0,20);
+  return name.length<=180?name:name.slice(0,180-extension.length)+extension;
+}
 function ingestAttachment(customer:string,msg:WebMessage,imports:string[]){
   if(!msg.file)return;
   const existing=row<{id:string;status:string}>('SELECT id,status FROM attachments WHERE message_id=?',msg.id);
   const id=existing?.id??randomUUID();
-  const downloadNow=!msg.outgoing||!!msg.albumId;
-  if(!existing)run('INSERT INTO attachments (id,customer_id,message_id,name,status,created,remote) VALUES (?,?,?,?,?,?,?)',id,customer,msg.id,basename(msg.file.name).slice(0,180),downloadNow?'Pending':'Available to download',msg.created,msg.file.remote);
+  const downloadNow=(!msg.outgoing||!!msg.albumId)&&!['video','audio','ptt','sticker'].includes(msg.kind);
+  if(!existing)run('INSERT INTO attachments (id,customer_id,message_id,name,status,created,remote) VALUES (?,?,?,?,?,?,?)',id,customer,msg.id,attachmentName(msg.file.name),downloadNow?'Pending':'Available to download',msg.created,msg.file.remote);
   if(downloadNow&&(!existing||existing.status==='Available to download'||existing.status==='Pending'))imports.push(id);
 }
 function ingest(account:string,msg:WebMessage,events:Event[],imports:string[],historical=false){
@@ -483,8 +505,8 @@ function ingest(account:string,msg:WebMessage,events:Event[],imports:string[],hi
   const prior=row<Message>('SELECT * FROM messages WHERE id=?',msg.id);
   if(prior&&msg.albumId&&prior.album_id!==msg.albumId)run('UPDATE messages SET album_id=? WHERE id=?',msg.albumId,msg.id);
   if(prior&&(historical||prior.status!=='history'||prior.direction!=='incoming')){
-    if(prior.kind==='ciphertext'&&msg.kind!=='ciphertext'){
-      run('UPDATE messages SET kind=?,body=? WHERE id=?',msg.kind,msg.text.slice(0,4096),msg.id);
+    if((prior.kind==='ciphertext'&&msg.kind!=='ciphertext')||(prior.body.length===4096&&msg.text.length>4096&&msg.text.startsWith(prior.body))){
+      run('UPDATE messages SET kind=?,body=? WHERE id=?',msg.kind,msg.text,msg.id);
     }
     ingestAttachment(prior.customer_id,msg,imports);
     return;
@@ -501,7 +523,7 @@ function ingest(account:string,msg:WebMessage,events:Event[],imports:string[],hi
   }else if(!prior)run('INSERT INTO customers (id,name,phone,created,last) VALUES (?,?,?,?,?)',customer,msg.name.slice(0,160)||msg.phone,msg.phone,msg.created,msg.created);
   if(alias&&mapped!==customer)store.save(alias,customer);
   run('INSERT OR IGNORE INTO conversations VALUES (?,?)',account,customer);
-  const body=msg.text.slice(0,4096);
+  const body=msg.text;
   if(prior)run("UPDATE messages SET body=?,kind=?,status='received',unread=1 WHERE id=?",body,msg.kind,msg.id);
   else run('INSERT INTO messages (id,account_id,customer_id,body,kind,direction,status,created,unread,album_id) VALUES (?,?,?,?,?,?,?,?,?,?)',msg.id,account,customer,body,msg.kind,msg.outgoing?'outgoing':'incoming',historical||msg.outgoing?'history':'received',msg.created,!msg.outgoing&&(!historical||msg.unread)?1:0,msg.albumId??null);
   ingestAttachment(customer,msg,imports);
@@ -530,14 +552,14 @@ function saveWebHistory(current:WebAdapter,messages:WebMessage[],prioritizeUnrea
   processIncoming([],imports);
 }
 function needsWebImport(current:WebAdapter):Parameters<WebAdapter['syncCachedMessages']>[0]{
-  const lookup=db.prepare('SELECT m.kind,m.album_id,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
+  const lookup=db.prepare('SELECT m.kind,m.album_id,length(m.body) AS length,a.id AS attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id WHERE m.account_id=? AND m.id=?');
   return message=>{
     const id=message.id?._serialized;
     if(!id)return false;
-    const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string;album_id:string|null}|undefined;
+    const saved=lookup.get(current.account,id) as {attachment:string|null;kind:string;album_id:string|null;length:number}|undefined;
     const albumId=albumParentId(message.rawData);
-    return !saved||saved.kind==='ciphertext'||(albumId!==undefined&&albumId!==saved.album_id)||
-      ((message.type==='image'||message.type==='document')&&!saved.attachment);
+    return !saved||saved.kind==='ciphertext'||(saved.length===4096&&message.body?.length>4096)||(albumId!==undefined&&albumId!==saved.album_id)||
+      ((isWebMedia(String(message.type))||message.hasMedia)&&!saved.attachment);
   };
 }
 async function recoverCachedWebMessages(){
@@ -571,7 +593,7 @@ async function recoverWebMessages(){
     if(web===current&&connection.status==='Connected'){
       webRecoveryFailures++;
       if(webRecoveryFailures===1)store.audit('WhatsApp message recovery',error instanceof Error?error.message:'Cached history could not be loaded.');
-      if(webRecoveryFailures>=3)retryWeb();
+      if(webRecoveryFailures>=3&&current.isBrowserOffline())retryWeb();
       else if(syncingWeb!==current&&connection.sync!==webSyncRetryStatus){
         connection={...connection,sync:webSyncRetryStatus};
         changed();
@@ -583,7 +605,7 @@ async function recoverWebMessages(){
 }
 setInterval(()=>void recoverWebMessages(),8_000).unref();
 setInterval(()=>void recoverCachedWebMessages(),1_000).unref();
-async function syncChatDocuments({id}:Input<'webChatSync'>){
+function webContact(id:string){
   const current=web;
   if(!current||connection.status!=='Connected')throw new Error('Connect WhatsApp Web before loading documents.');
   const customer=row<Customer>('SELECT * FROM customers WHERE id=?',id);
@@ -591,6 +613,32 @@ async function syncChatDocuments({id}:Input<'webChatSync'>){
   const prefix='webContact:'+current.account+':';
   const aliases=rows<{key:string}>('SELECT key FROM settings WHERE substr(key,1,?)=? AND value=?',prefix.length,prefix,JSON.stringify(id))
     .map(item=>item.key.slice(prefix.length));
+  return {current,aliases,customer};
+}
+async function webAvatar({id}:Input<'webAvatar'>){
+  try{
+    const {current,aliases,customer}=webContact(id);
+    const source=await current.profilePhoto(aliases,customer.phone);
+    if(!source||current!==web)return null;
+    const url=new URL(source);
+    if(url.protocol!=='https:'||url.port||!(/\.(whatsapp\.net|whatsapp\.com|fbcdn\.net)$/i.test(url.hostname)))return null;
+    const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(5000)});
+    if(!response.ok||!response.body||!/^image\/(jpeg|png|webp)/i.test(response.headers.get('content-type')??''))return null;
+    const reader=response.body.getReader(),chunks:Uint8Array[]=[];
+    let size=0;
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      size+=value.length;
+      if(size>2_000_000){await reader.cancel();return null}
+      chunks.push(value);
+    }
+    const photo=await sharp(Buffer.concat(chunks),{limitInputPixels:8_000_000}).rotate().resize(96,96).jpeg().toBuffer();
+    return current===web?'data:image/jpeg;base64,'+photo.toString('base64'):null;
+  }catch{return null}
+}
+async function syncChatDocuments({id}:Input<'webChatSync'>){
+  const {current,aliases,customer}=webContact(id);
   const {messages,partial}=await current.syncChat(aliases,customer.phone);
   if(web!==current||connection.status!=='Connected')throw new Error('WhatsApp Web disconnected while loading documents.');
   const imports:string[]=[];
@@ -618,19 +666,19 @@ async function syncWebChats(onConnect=false){
   syncingWeb=current;
   webHistoryRetryAt=0;
   connection={...connection,sync:'Syncing recent chats…'};changed();
-  const sync=()=>current.syncHistory(messages=>saveWebHistory(current,messages));
+  const sync=()=>current.syncHistory(messages=>saveWebHistory(current,messages),false,needsWebImport(current));
   try{
     let result;
     if(onConnect){
       result=await sync().catch(()=>undefined);
-      if(!result?.imported){
+      if(!result?.chats||result.failed&&!result.imported){
         await new Promise(resolve=>setTimeout(resolve,1500));
         if(web!==current||connection.status!=='Connected')return;
         result=await sync();
       }
     }else result=await sync();
     if(web===current&&connection.status==='Connected'){
-      if(result.failed&&!result.imported)webHistoryRetryAt=Date.now()+60_000;
+      if(result.failed)webHistoryRetryAt=Date.now()+60_000;
       const sync=result.imported
         ?'Recent chats synced'+(result.failed?' · Some history could not be loaded':'')
         :result.failed?webSyncRetryStatus:result.chats?'Waiting for WhatsApp messages. Auto-sync is on.':'No direct chats found on WhatsApp Web';
@@ -651,7 +699,7 @@ async function connectWeb(_input:null=null,automatic=false){
   if(cloudTransition)throw new Error('Wait for Cloud API verification to finish.');
   if(adapter)throw new Error('Log out of the Cloud API connection before linking WhatsApp Web.');
   if(webTransition||connection.status==='Connected')return;
-  if(!automatic)webRetryAttempt=0;
+  if(!automatic){webRetryAttempt=0;expiredLinkRetries=0}
   if(webRetry){clearTimeout(webRetry);webRetry=undefined}
   const operation=++webOperation;
   webTransition=true;
@@ -672,12 +720,19 @@ async function connectWeb(_input:null=null,automatic=false){
       },
       qr(image,info){
         if(web===next&&connection.qrClientId===info.clientId&&connection.qrGeneratedAt===info.generatedAt){
+          clearTimeout(webRetry);webRetry=undefined;
           connection={...connection,status:'QR Ready',qr:image,detail:undefined};
           changed();
         }
       },
       qrExpired(info){
         if(web===next&&connection.qrClientId===info.clientId&&connection.qrGeneratedAt===info.generatedAt){
+          // Give WhatsApp's own QR rotation time to arrive before restarting an expired login.
+          if(expiredLinkRetries<2)setTimeout(()=>{
+            if(shuttingDown||web!==next||connection.status!=='QR Expired'||connection.qrGeneratedAt!==info.generatedAt)return;
+            expiredLinkRetries++;
+            void connectWeb(null,true).catch(()=>{});
+          },3_000).unref();
           connection={...connection,status:'QR Expired',qr:undefined,detail:'This QR code is no longer fresh. Restart WhatsApp Engine to request a new code.'};
           changed();
         }
@@ -692,6 +747,7 @@ async function connectWeb(_input:null=null,automatic=false){
         if(web!==next||connection.status==='Connected')return;
         run('INSERT INTO whatsapp_accounts VALUES (?,?) ON CONFLICT(id) DO UPDATE SET phone=excluded.phone',account,phone);
         store.save('lastWebAccount',account);
+        expiredLinkRetries=0;
         webRecoveryFailures=0;
         webHistoryRetryAt=0;
         webRetryAttempt=0;
@@ -700,17 +756,17 @@ async function connectWeb(_input:null=null,automatic=false){
         void recoverCachedWebMessages();
         void recoverWebMessages();
         void syncWebChats(true);
-        for(const a of rows<{id:string}>("SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.account_id=? AND a.remote IS NOT NULL AND (a.status='Pending' OR (a.status='Available to download' AND m.direction='incoming')) ORDER BY a.created DESC",account))void receiveMedia(a.id).catch(()=>{});
+        for(const a of rows<{id:string}>("SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.account_id=? AND a.remote IS NOT NULL AND (a.status='Pending' OR (a.status='Available to download' AND m.direction='incoming' AND m.kind NOT IN ('sticker','video','audio','ptt'))) ORDER BY CASE WHEN m.direction='incoming' AND m.kind IN ('image','document') THEN 0 ELSE 1 END,a.created DESC",account))void receiveMedia(a.id).catch(()=>{});
       },
       offline(detail,retry=false){
         if(web===next){
           connection={...connection,status:'Connection Failed',qr:undefined,qrClientId:undefined,qrGeneratedAt:undefined,detail};
           changed();
-          if(retry||(store.setting('lastWebAccount')&&/browser closed|did not finish starting|could not finish initializing/i.test(detail)))retryWeb();
+          if(retry||/browser closed|did not finish starting|could not finish initializing|did not provide a fresh QR event/i.test(detail))retryWeb();
         }
       },
       progress(status){
-        if(web===next&&connection.status!=='Connected'&&connection.status!=='Connection Failed'){
+        if(web===next&&!connection.qr&&connection.status!=='Connected'&&connection.status!=='Connection Failed'){
           connection={...connection,status,detail:undefined};changed();
         }
       },
@@ -735,7 +791,7 @@ async function connectWeb(_input:null=null,automatic=false){
         const stopDetail=stopError instanceof Error?stopError.message.replace(/[\r\n\t]+/g,' ').slice(0,240):'Unknown shutdown error.';
         connection={...connection,detail:connection.detail+' Browser shutdown also failed: '+stopDetail};changed();
       }
-      if(web===next&&store.setting('lastWebAccount')&&/already running for|timed?\s*out|timeout|target closed|ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|NAME_NOT_RESOLVED|CONNECTION_[A-Z_]+)/i.test(reason))retryWeb();
+      if(web===next&&/already running for|timed?\s*out|timeout|target closed|ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|NAME_NOT_RESOLVED|CONNECTION_[A-Z_]+)/i.test(reason))retryWeb();
     }
   }catch(error){
     if(operation===webOperation){
@@ -815,7 +871,8 @@ async function deliverNotifications(){
  notificationBusy=true;let touched=false;
  try{for(const item of rows<{id:string;rule_id:string;customer_id:string;account_id:string;body:string;event_key:string}>("SELECT * FROM notification_outbox WHERE account_id=? AND status='Pending' AND due<=? ORDER BY due,rowid LIMIT 10",account,Date.now())){
   if(shuttingDown||connectedWhatsAppAccount()!==account)break;
-  touched=true;const [event,jobId]=item.event_key.split(':');if(['pickup','print-completed'].includes(event)&&!allFilesConfirmed(jobId)){run("UPDATE notification_outbox SET status='Cancelled',error='Order files are not all confirmed printed' WHERE id=?",item.id);continue}
+  touched=true;
+  if(silentPrintStage(item.event_key.split(':')[0])){run("UPDATE notification_outbox SET status='Cancelled',error='Print stage messages disabled' WHERE id=?",item.id);continue}
   const storedRule=row<{data:string}>('SELECT data FROM automation_rules WHERE id=?',item.rule_id);
   const rule=storedRule?JSON.parse(storedRule.data) as Rule:undefined;
   if(!rule?.enabled){run("UPDATE notification_outbox SET status='Cancelled',error='Rule disabled' WHERE id=?",item.id);continue}
@@ -835,7 +892,7 @@ setInterval(()=>void probe(),30000).unref();
 type HandlerMap={ [K in Operation]?: (input:Input<K>)=>unknown };
 const handlers:HandlerMap={
   async importStudioPrint({name,bytes}:Input<'importStudioPrint'>){
-    const buffer=Buffer.from(bytes);
+    const buffer=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
     if(buffer.subarray(0,5).toString()!=='%PDF-')throw new Error('Prepare a PDF before opening print settings.');
     const hash=createHash('sha256').update(buffer).digest('hex');
     const existing=row<{id:string}>("SELECT id FROM attachments WHERE customer_id IS NULL AND hash=? AND status='Ready' AND mime='application/pdf'",hash);
@@ -843,7 +900,7 @@ const handlers:HandlerMap={
     const id=randomUUID();
     const filename=basename(name).replace(/[^\p{L}\p{N} ._-]/gu,'_').replace(/[. ]+$/,'').slice(0,176)||'PDF Studio output';
     run("INSERT INTO attachments (id,customer_id,name,status,created) VALUES (?,NULL,?,'Pending',?)",id,filename+'.pdf',now());
-    try{await saveMedia(id,buffer);return id}
+    try{await saveMedia(id,buffer,true);return id}
     catch(error){run("UPDATE attachments SET status='Failed' WHERE id=?",id);throw error}
   },
   async confirmPrintSubmissions({id,entries}:Input<'confirmPrintSubmissions'>){
@@ -880,6 +937,7 @@ const handlers:HandlerMap={
   snapshot,setup(input){store.atomic(()=>{store.save('shop',input);run('INSERT INTO shops VALUES (1,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',input.shop);store.audit('Settings saved',input.shop)})},
   webConnect:connectWeb,
   webSync:()=>syncWebChats(),
+  webAvatar,
   webChatSync:syncChatDocuments,
   async connect(input){
     if(web||webTransition)throw new Error('Log out of the WhatsApp Web connection first.');
@@ -921,11 +979,17 @@ const handlers:HandlerMap={
     if(account)run('UPDATE messages SET unread=0 WHERE customer_id=? AND account_id=?',id,account);
     else run('UPDATE messages SET unread=0 WHERE customer_id=?',id);
   },
-  retryMedia:({id})=>receiveMedia(id),
+  retryMedia:({id,visible})=>{
+    if(!visible)return receiveMedia(id,false,true);
+    // Only promote incoming work from this session. Respect cancellations and reserve a slot for clicks.
+    if(!web?.account||connection.status!=='Connected')return;
+    const candidate=row<{id:string}>("SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.id=? AND m.account_id=? AND m.direction='incoming' AND m.kind IN ('image','document') AND a.status IN ('Pending','Failed')",id,web.account);
+    if(candidate)void receiveMedia(id,true).catch(()=>{});
+  },
   cancelMedia({id}){
     const active=mediaDownloads.get(id);
     const file=row<Attachment>('SELECT * FROM attachments WHERE id=?',id);
-    if(!file?.message_id||['Ready','Needs conversion'].includes(file.status))return;
+    if(!file?.message_id||['Ready','Needs conversion','Downloaded'].includes(file.status))return;
     active?.controller.abort();
     const retries=store.setting<Record<string,{attempt:number;due:number}>>('mediaRetries')??{};
     delete retries[id];store.save('mediaRetries',retries);
@@ -961,13 +1025,24 @@ const handlers:HandlerMap={
     inflight.add(id);
     try{
       const original=join(mediaDir,source.path),imageSource=source.mime.startsWith('image/');
-      const bytes=imageSource?await sharp(original,{limitInputPixels:40_000_000}).rotate().png().toBuffer():
-        await convertOfficeDocument(join(__dirname,'office.ps1'),original,mode,includeHidden);
+
       const converted=randomUUID();
       const suffix=mode==='pages'?(includeHidden?' (all slides)':''):' ('+mode+(includeHidden?', all slides':'')+')';
       const name=source.name.replace(/\.[^.]+$/,'').slice(0,145)+suffix+(imageSource?'.png':'.pdf');
       run("INSERT INTO attachments (id,customer_id,name,status,created) VALUES (?,?,?,'Pending',?)",converted,source.customer_id,name,now());
-      try{await saveMedia(converted,bytes);store.save(key,converted)}
+      try{
+        if(imageSource)await saveMedia(converted,await sharp(original,{limitInputPixels:40_000_000}).rotate().png().toBuffer());
+        else{
+          const saved=await convertOfficeDocument(join(__dirname,'office.ps1'),original,mode,includeHidden,async output=>
+            storeDownload(mediaDir,{stream:createReadStream(output),size:(await stat(output)).size},new AbortController().signal,()=>{},async path=>{
+              const type=await identifyLargeMedia(path);
+              if(type.mime!=='application/pdf')throw new Error('Office did not generate a valid PDF.');
+              return type;
+            }));
+          run("UPDATE attachments SET mime=?,status='Ready',bytes=?,hash=?,path=? WHERE id=?",saved.mime,saved.bytes,saved.hash,saved.path,converted);
+        }
+        store.save(key,converted);
+      }
       catch(e){run('DELETE FROM attachments WHERE id=?',converted);throw e}
       store.audit('Document converted',name);
       return converted;
@@ -1085,13 +1160,12 @@ const internal:Record<string,(input:never)=>unknown>={
     await mediaRecovery;
     for(const path of paths){
       const {size}=await stat(path);
-      if(size>maxLocalPdfBytes)throw new Error('PDF files can be up to 400 MB.');
-      const name=basename(path).slice(0,180);
+      if(size>mediaLimit)throw new Error('Files can be up to 2 GB.');
+      const name=attachmentName(path);
       const saved=await storeDownload(mediaDir,{stream:createReadStream(path),size},new AbortController().signal,()=>{},async(staged,bytes)=>{
-        if(bytes>maxLocalPdfBytes)throw new Error('PDF files can be up to 400 MB.');
         if(bytes<=32*1024**2)return identify(await readFile(staged),name);
-        const type=await identifyLargeMedia(staged);
-        if(type.mime!=='application/pdf')throw new Error('Only PDF files can exceed 32 MB.');
+        const type=await identifyLargeMedia(staged,name);
+        if(type.mime!=='application/pdf'&&!type.mime.startsWith('application/x-bloom-office-'))throw new Error('Only PDF and Office files can exceed 32 MB.');
         return type;
       });
       const inserted=store.atomic(()=>{
@@ -1167,7 +1241,7 @@ const internal:Record<string,(input:never)=>unknown>={
     if(status!=='Submitted')return;
     const entry=row<{job_id:string}>('SELECT job_id FROM print_queue WHERE id=?',id)!;
     const order=job(entry.job_id);
-    if(order.customer_id)void automation({id:order.id,jobId:order.id,kind:'print-queued',customer:order.customer_id})
+    if(order.customer_id&&allFilesConfirmed(order.id,true))void automation({id:order.id,jobId:order.id,kind:'print-queued',customer:order.customer_id})
       .catch(()=>store.audit('Automation error','The print queue notification could not be processed.'));
   },
   async queue({id,status}:Input<'queue'>){const item=row<{job_id:string;status:string}>('SELECT * FROM print_queue WHERE id=?',id);if(!item||!['Submitted','Unconfirmed','Failed'].includes(item.status)||status==='Completed'&&item.status==='Failed')throw new Error('This queue entry cannot be updated.');
@@ -1179,6 +1253,11 @@ const internal:Record<string,(input:never)=>unknown>={
     const customer=order.customer_id?row<{name:string}>('SELECT name FROM customers WHERE id=?',order.customer_id):undefined;
     return {order,customer:customer?.name??'Walk-in',shop:store.setting<Input<'setup'>>('shop')?.shop??'BloomConnect',
       files:printFiles(id).map(file=>row<{name:string}>('SELECT name FROM attachments WHERE id=?',file)?.name??'Document')};
+  },
+  attachmentForSave({id}:{id:string}){
+    const file=row<Attachment&{path:string}>("SELECT * FROM attachments WHERE id=? AND status IN ('Ready','Needs conversion','Downloaded')",id);
+    if(!file||!storedMediaName.test(file.path))throw new Error('The file is not available.');
+    return {name:file.name,path:join(mediaDir,file.path)};
   },
   attachmentData({id}:{id:string}){const file=readyFile(id);return {name:file.name,mime:file.mime,path:join(mediaDir,file.path)}},
   async saveBackup({path}:{path:string}){await mkdir(join(path,'documents'),{recursive:true});run('VACUUM INTO ?',join(path,'bloomconnect.sqlite'));try{for(const file of await readdir(mediaDir))if(/^[a-f0-9]{64}\./.test(file)&&['pdf','jpg','png','webp','tiff','heic',...officeExtensions].some(ext=>file.endsWith('.'+ext)))await copyFile(join(mediaDir,file),join(path,'documents',file))}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}return true}
@@ -1194,7 +1273,7 @@ process.on('message',async(message:{id:number;operation:string;input:never})=>{
     const result=handler?await handler(message.input):await publicHandler!(schemas[operation].parse(message.input));
     process.send?.({id:message.id,result});
   }catch(error){const detail=error instanceof Error?error.message:'Operation failed.';process.send?.({id:message.id,error:detail.includes('UNIQUE constraint')?'This record already exists.':detail})}
-  finally{if(!['snapshot','getPreview','documentReference','printable','receiptData','billData','attachmentData','notificationLog','pricingRules','printPresets','scanPreview','cancelScan'].includes(message.operation))changed()}
+  finally{if(!['snapshot','webAvatar','getPreview','documentReference','printable','receiptData','billData','attachmentForSave','attachmentData','notificationLog','pricingRules','printPresets','scanPreview','cancelScan'].includes(message.operation))changed()}
 });
 
 if(store.setting('whatsappProvider')==='web')void connectWeb().catch(()=>{});

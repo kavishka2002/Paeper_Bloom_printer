@@ -7,6 +7,8 @@ import {Worker} from 'node:worker_threads';
 import {pathToFileURL} from 'node:url';
 import type {ScanPreview,ScanSettings} from '../../packages/shared/scan';
 
+import {createWorker} from 'tesseract.js';
+import {convertOfficeDocument} from '../../packages/printing/office';
 const execute=promisify(execFile);
 
 export async function writeStudioExport(path:string,format:string,bytes:Uint8Array){
@@ -45,13 +47,26 @@ async function installed(program:string,relative:string){
  }
 }
 
+async function bundledOcr(bytes:Uint8Array,language:string){
+ const worker=await createWorker(language,1,{langPath:join(__dirname,'ocr'),cacheMethod:'none',errorHandler:()=>{}});
+ let timer:NodeJS.Timeout|undefined;
+ try{
+  const {data}=await Promise.race([
+   worker.recognize(Buffer.from(bytes),{},{text:true,pdf:true}),
+   new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('OCR timed out. Try a smaller scan.')),120000)})
+  ]);
+  if(!data.pdf?.length)throw new Error('OCR could not create a searchable PDF.');
+  return {text:data.text,pdf:new Uint8Array(data.pdf)};
+ }finally{clearTimeout(timer);await worker.terminate()}
+}
+
 export async function recognizeStudioScan(bytes:Uint8Array,language:string){
  const binary=await installed('tesseract.exe','Tesseract-OCR');
- if(!binary)throw new Error('Install Tesseract OCR for Windows in Program Files. Include the English (eng) and Sinhala (sin) language packs you need.');
+ if(!binary)return bundledOcr(bytes,language);
  try{
   const {stdout}=await execute(binary,['--list-langs'],{windowsHide:true,timeout:10_000});
   const languages=stdout.split(/\r?\n/).map(value=>value.trim());
-  if(language.split('+').some(value=>!languages.includes(value)))throw new Error('The selected OCR language pack is missing. Install it in the Tesseract tessdata folder.');
+  if(language.split('+').some(value=>!languages.includes(value)))return bundledOcr(bytes,language);
  }catch(error){throw new Error(error instanceof Error?error.message:'Tesseract language detection failed.')}
  return temporary(async folder=>{
   const input=join(folder,'input.png'),output=join(folder,'recognized');
@@ -65,10 +80,15 @@ export async function recognizeStudioScan(bytes:Uint8Array,language:string){
 export async function convertStudioWord(bytes:Uint8Array){
  if(bytes[0]!==0x50||bytes[1]!==0x4b)throw new Error('Choose a valid DOCX document.');
  const binary=await installed('soffice.com',join('LibreOffice','program'));
- if(!binary)throw new Error('Install LibreOffice for Windows in Program Files to convert DOCX to PDF.');
+
  return temporary(async folder=>{
   const input=join(folder,'document.docx');
   await writeFile(input,bytes);
+  if(!binary){
+   const script=join(folder,'office.ps1');
+   await writeFile(script,await readFile(join(__dirname,'office.ps1')));
+   return convertOfficeDocument(script,input,'pages',false,async path=>new Uint8Array(await readFile(path)));
+  }
   try{
    const {stdout}=await execute(binary,['-env:UserInstallation='+pathToFileURL(join(folder,'profile')).href,'--headless','--convert-to','pdf:writer_pdf_Export','--outdir',folder,input],{windowsHide:true,timeout:120_000});
    if(!stdout.trim())throw new Error('No conversion output.');
@@ -78,7 +98,8 @@ export async function convertStudioWord(bytes:Uint8Array){
 }
 
 export async function secureStudioPdf(input:{bytes:Uint8Array;mode:'protect'|'unlock';password:string;owner:string;printing:'full'|'low'|'none'}){
- const binary=await installed('qpdf.exe',join('qpdf','bin'));
+ const bundled=join(__dirname,'qpdf','qpdf.exe').replace('app.asar\\','app.asar.unpacked\\');
+ const binary=await access(bundled).then(()=>bundled,()=>installed('qpdf.exe',join('qpdf','bin')));
  if(!binary)throw new Error('Install qpdf for Windows with qpdf.exe in Program Files\\qpdf\\bin to change PDF security.');
  return temporary(async folder=>{
   const source=join(folder,'input.pdf'),destination=join(folder,'output.pdf'),options=join(folder,'options.txt');

@@ -1,3 +1,5 @@
+import {isVirtualPrinter,isFileOutputPrinter} from './capabilities';
+import type {Printer} from '../shared/contracts';
 import {execFile,spawn} from 'node:child_process';
 import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -65,4 +67,25 @@ export function openPrinterDialog(printer:string,kind:'preferences'|'properties'
   if(process.platform!=='win32')throw new Error('Native printer dialogs require Windows.');
   // No shell interpolation: the printer name is a single process argument.
   return new Promise<void>((resolve,reject)=>{const child=spawn('rundll32.exe',['printui.dll,PrintUIEntry',kind==='preferences'?'/e':'/p','/n',printer],{windowsHide:false,stdio:'ignore'});child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(new Error('Windows could not open this printer dialog.')))});
+}
+
+export async function installedPrinters(enumerate:()=>Promise<{name:string;displayName:string;isDefault?:boolean;status?:number}[]>):Promise<Printer[]>{
+ let devices:Printer[];
+ try{devices=(await enumerate()).map(p=>({...p,isDefault:p.isDefault??false}))}catch(e){if(process.platform!=='win32')throw e;devices=[]}
+ if(process.platform!=='win32'||devices.some(p=>p.isDefault&&!isVirtualPrinter(p.name)&&!isVirtualPrinter(p.displayName)))return devices;
+ // Some shared Windows queues are omitted by Chromium after a reconnect.
+ const command='[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Printer -ErrorAction Stop | Select-Object Name,Default,DriverName,PortName,WorkOffline)';
+ const output=await new Promise<string>(resolve=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],
+  {windowsHide:true,timeout:5000,encoding:'utf8'},(error,stdout)=>resolve(error?'':stdout)));
+ if(!output)return devices;
+ try{
+  const queues=z.array(z.object({Name:z.string(),Default:z.boolean(),DriverName:z.string(),PortName:z.string(),WorkOffline:z.boolean()})).parse(JSON.parse(output));
+  for(const q of queues){
+   const existing=devices.find(p=>p.name.toLowerCase()===q.Name.toLowerCase());
+   if(existing){existing.isDefault=q.Default;continue}
+   if(q.WorkOffline||isVirtualPrinter(q.Name)||isVirtualPrinter(q.DriverName)||isFileOutputPrinter(q.PortName))continue;
+   devices.push({name:q.Name,displayName:q.Name,isDefault:q.Default});
+  }
+ }catch{ /* Keep the original Windows list if the secondary query is unavailable. */ }
+ return devices;
 }

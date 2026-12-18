@@ -4,10 +4,11 @@ import {mkdir,open,readdir,rename,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Readable,Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
+import {officeDocument} from '../printing/office';
 import sharp from 'sharp';
 
 export const mediaLimit=2*1024**3;
-export const storedMediaName=/^[a-f0-9]{64}\.(pdf|jpg|png|webp|tiff|heic|docx?|xlsx?|pptx?|txt)$/;
+export const storedMediaName=/^[a-f0-9]{64}\.(pdf|jpg|png|webp|tiff|heic|docx?|xlsx?|pptx?|txt|bin)$/;
 
 export async function removePartialDownloads(directory:string){
   const files=await readdir(directory).catch(()=>[]);
@@ -52,12 +53,16 @@ export async function storeDownload<T extends {extension:string;mime:string;need
   }finally{await unlink(temp).catch(()=>{})}
 }
 
-export async function identifyLargeMedia(path:string):Promise<{extension:string;mime:string;needsConversion?:boolean}>{
+export async function identifyLargeMedia(path:string,name=''):Promise<{extension:string;mime:string;needsConversion?:boolean}>{
   const handle=await open(path,'r');
   try{
-    const header=Buffer.alloc(5);
+    const header=Buffer.alloc(8);
     await handle.read(header,0,header.length,0);
-    if(header.toString()==='%PDF-')return {extension:'pdf',mime:'application/pdf'};
+    if(header.subarray(0,5).toString()==='%PDF-')return {extension:'pdf',mime:'application/pdf'};
+    if(/\.(docx?|pptx?|xlsx?)$/i.test(name)){
+      const office=officeDocument(name,header);
+      if(office)return {...office,needsConversion:true};
+    }
   }finally{await handle.close()}
   const image=sharp(path,{limitInputPixels:40_000_000});
   const {format,pages}=await image.metadata();

@@ -1,4 +1,5 @@
-import {ArrowDown,ArrowLeft,ArrowUp,Crop,FilePenLine,Files,FileText,FolderOpen,Images,Layers,LockKeyhole,Merge,Minimize2,Printer,RotateCcw,RotateCw,Save,ScanLine,Scissors,Signature,Sparkles,Stamp,Upload} from 'lucide-react';
+import {TicketNumbering} from './ticket-numbering';
+import {Ticket,ArrowDown,ArrowLeft,ArrowUp,Crop,FilePenLine,Files,FileText,FolderOpen,Images,Layers,LockKeyhole,Merge,Minimize2,Printer,RotateCcw,RotateCw,Save,ScanLine,Scissors,Signature,Sparkles,Stamp,Upload} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import {selectPages} from '../../packages/printing/layout';
 import {splitStudioPages,type StudioImage,type StudioMark,type StudioOutput,type StudioPage} from '../../packages/printing/studio-pages';
@@ -28,10 +29,11 @@ const tools=[
  {id:'ocr',name:'OCR Scanner',icon:ScanLine,description:'Recognize the current page or a scanned image with local Tesseract.'},
  {id:'crop',name:'Crop & Deskew',icon:Crop,description:'Set page margins and rotate pages. Use document cleanup to straighten scans.'},
  {id:'pdf-to-word',name:'PDF to Word',icon:FileText,description:'Extract selectable PDF text into an editable DOCX.'},
- {id:'word-to-pdf',name:'Word to PDF',icon:FileText,description:'Convert DOCX locally with LibreOffice.'},
+ {id:'word-to-pdf',name:'Word to PDF',icon:FileText,description:'Convert DOCX locally with Microsoft Word or LibreOffice.'},
  {id:'sign',name:'Sign PDF',icon:Signature,description:'Place a visible drawn, typed, or uploaded signature.'},
  {id:'protect',name:'Protect PDF',icon:LockKeyhole,description:'Open protected PDFs and manage passwords with qpdf.'},
  {id:'batch',name:'Batch PDF Tools',icon:Files,description:'Compress, rotate, or watermark multiple PDFs.'},
+ {id:'tickets',name:'Ticket Numbering',icon:Ticket,description:'Place serial numbers on artwork and print a numbered set.'},
 ] as const;
 type Tool=typeof tools[number]['id'];
 
@@ -87,7 +89,7 @@ function PagePreview({source,page,turn,zoom=1,thumbnail=false,onPosition}:{sourc
 export function PdfWorkspace(){
  const {refresh}=useData(),setWorkspace=useWorkspace(state=>state.set);
  const whatsAppChats=useStudioWhatsAppChats();
- const [tool,setTool]=useState<Tool>(),[sources,setSources]=useState<Source[]>([]);
+ const [tool,setTool]=useState<Tool|undefined>(()=>useWorkspace.getState().ticketArtwork?'tickets':undefined),[sources,setSources]=useState<Source[]>([]);
  const [pages,setPages]=useState<StudioPage[]>([]),[past,setPast]=useState<StudioPage[][]>([]),[future,setFuture]=useState<StudioPage[][]>([]);
  const [current,setCurrent]=useState(0),[zoom,setZoom]=useState(1),[grid,setGrid]=useState(false);
  const [splitMode,setSplitMode]=useState('extract'),[range,setRange]=useState(''),[inputRange,setInputRange]=useState('');
@@ -187,7 +189,7 @@ export function PdfWorkspace(){
       imported.push({name:file.name,bytes:new Uint8Array(await (await canvas.convertToBlob({type:/\.jpe?g$/i.test(file.name)?'image/jpeg':'image/png',quality:.95})).arrayBuffer())});
      }finally{image.close()}
     }
-    if(live.current){setScanIndex(images.length);setImages([...images,...imported]);setCleaned(undefined);setResult(undefined);setNotice(imported.length+' images added.')}
+    if(live.current){setScanIndex(images.length);setOcrPdf(undefined);setOcrText('');setImages([...images,...imported]);setCleaned(undefined);setResult(undefined);setNotice(imported.length+' images added.')}
     return true;
    }
    for(const file of files){
@@ -255,7 +257,25 @@ export function PdfWorkspace(){
   canvas.width=0;canvas.height=0;
   return new Uint8Array(await blob.arrayBuffer());
  }
+ // Use browser shaping for scripts outside the built-in PDF font, including Sinhala.
+ async function prepareMarks(groups:StudioPage[][]){
+  const cache=new Map<StudioMark,StudioMark>();
+  for(const group of groups)for(const frame of group)for(const mark of frame.marks??[]){
+   if(mark.kind!=='text'||!/[^\x00-\xff]/u.test(mark.text)||cache.has(mark))continue;
+   const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d')!;
+   const font='64px "Noto Sans Sinhala", "Iskoola Pota", sans-serif';
+   await document.fonts.load(font,mark.text);
+   ctx.font=font;
+   const width=Math.ceil(ctx.measureText(mark.text).width)+10;
+   if(width>16000)throw new Error('Use a shorter text overlay.');
+   canvas.width=width;canvas.height=110;ctx.font=font;ctx.fillStyle='#1f2633';ctx.fillText(mark.text,5,78);
+   const image=Uint8Array.from(atob(canvas.toDataURL().split(',')[1]),char=>char.charCodeAt(0));
+   cache.set(mark,{...mark,kind:'image',image,size:width*mark.size/64});
+  }
+  return cache.size?groups.map(group=>group.map(frame=>({...frame,marks:frame.marks?.map(mark=>cache.get(mark)??mark)}))):groups;
+ }
  async function processWorker(request:StudioRequest){
+  if(request.operation==='pages')request.args[1]=await prepareMarks(request.args[1]);
   const task=new Worker(new URL('./pdf-workspace-worker.ts',import.meta.url),{type:'module'});
   worker.current=task;
   try{
@@ -315,13 +335,17 @@ export function PdfWorkspace(){
     if(live.current){setResult({name:word.name.replace(/\.docx$/i,'').slice(0,180),format:'pdf',bytes});setNotice('Word conversion ready. Check that fonts and layout match the source.')}
     return;
    }
+   if(tool==='sign'&&!pages.some(page=>page.marks?.some(mark=>mark.signature))){
+     throw new Error('Place a signature on a page before preparing the signed PDF.');
+   }
    if(tool==='protect'){
+    if(!owner||securityMode==='protect'&&!password)throw new Error('Enter the required passwords in Protect PDF.');
     const source=sources[pages[current].source];
     const bytes=await window.bloom.call('secureStudioPdf',{bytes:new Uint8Array(source.bytes),mode:securityMode,password,owner,printing});
     if(live.current){setResult({name,format:'pdf',bytes});setNotice('Security change ready to save.')}
     return;
    }
-   if(!imageTool&&pages.some(page=>sources[page.source].protected))throw new Error('A page is password protected. Unlock an authorized copy in Protect PDF before exporting it.');
+   if(!imageTool&&!(scanTool&&images[scanIndex])&&pages.some(page=>sources[page.source].protected))throw new Error('A page is password protected. Unlock an authorized copy in Protect PDF before exporting it.');
    if(tool==='pdf-to-word'){
     const extracted:string[][]=[];
     for(const number of selectPages(range,pages.length)){
@@ -437,9 +461,10 @@ export function PdfWorkspace(){
   return ()=>window.removeEventListener('keydown',keydown);
  },[result]);
  function showTool(next:Tool|undefined){
+  if((next==='ocr'||next==='cleanup')&&!pages.length&&images.length&&!images[scanIndex])setScanIndex(0);
   setTool(next);setResult(undefined);setRange('');setCleaned(undefined);setOcrPdf(undefined);setOcrText('');
   setViewPassword('');setPassword('');setOwner('');setFailure('');setNotice('');
-  setMark(previous=>({...previous,kind:'text',image:undefined,opacity:next==='watermark'?.3:1,angle:next==='watermark'?30:0}));
+  setMark(previous=>({...previous,kind:'text',size:next==='sign'?120:20,image:undefined,opacity:next==='watermark'?.3:1,angle:next==='watermark'?30:0}));
  }
  async function loadMarkImage(file:File){
   try{
@@ -454,6 +479,7 @@ export function PdfWorkspace(){
    }finally{bitmap.close()}
   }catch(error){if(live.current)setFailure(error instanceof Error?error.message:String(error))}
  }
+ if(tool==='tickets')return <TicketNumbering back={()=>showTool(undefined)}/>;
  const frame=pages[current];
  const activeTool=tools.find(option=>option.id===tool);
  return <section className="pdf-workspace stack" onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()}}
@@ -489,10 +515,11 @@ export function PdfWorkspace(){
    </button>)}</div>
    {pages.length>0&&<Button className="secondary" onClick={()=>showTool('organize')}><FilePenLine size={16}/> Return to {pages.length}-page workspace</Button>}
   </>}
+  {notice&&<p role="status">{notice}</p>}{failure&&<p role="alert">{failure}</p>}
   {(!tool||!canPrepare)&&<Panel className="studio-pdf-drop">
    <Upload size={26}/><strong>{wordTool?'Drop a DOCX here':imageTool||photoBackground?'Drop images here':scanTool?'Drop a scanned PDF or image here':'Drop PDFs here'}</strong><Button className="secondary" disabled={busy} onClick={()=>open.current?.click()}>Browse files</Button>
   </Panel>}
-  {wordTool&&<Panel className="stack">{word&&<strong>{word.name}</strong>}<small>Requires LibreOffice and the fonts used in the Word document.</small></Panel>}
+  {wordTool&&<Panel className="stack">{word&&<strong>{word.name}</strong>}<small>Use LibreOffice or Microsoft Word. Close Word before starting a Microsoft Word conversion.</small></Panel>}
   {photoBackground&&images.length>0&&<Panel className="stack">
    <fieldset className="form-grid studio-pdf-options" disabled={busy}>
     <label>Photo<select value={Math.max(0,scanIndex)} onChange={e=>{setScanIndex(Number(e.target.value));setResult(undefined)}}>{images.map((image,index)=><option value={index} key={index}>{image.name}</option>)}</select></label>
@@ -553,7 +580,7 @@ export function PdfWorkspace(){
     <Button className="quiet" disabled={busy||index===0} onClick={()=>{
      const next=[...images];[next[index-1],next[index]]=[next[index],next[index-1]];setImages(next);setResult(undefined);
     }}>Move earlier</Button>
-    <Button className="quiet" disabled={busy} onClick={()=>{setImages(images.filter((_,i)=>i!==index));setResult(undefined)}}>Remove</Button>
+    <Button className="quiet" disabled={busy} onClick={()=>{setImages(images.filter((_,i)=>i!==index));setScanIndex(0);setResult(undefined);setOcrPdf(undefined);setCleaned(undefined)}}>Remove</Button>
    </div>)}
    <fieldset className="form-grid studio-pdf-options" disabled={busy}>
     <label>Paper<select value={paper} onChange={e=>{setPaper(e.target.value as typeof paper);setResult(undefined)}}>{['A4','A3','Letter'].map(name=><option key={name}>{name}</option>)}</select></label>
@@ -622,7 +649,7 @@ export function PdfWorkspace(){
      {tool==='pdf-to-word'&&<><label>Pages<input value={range} onChange={e=>{setRange(e.target.value);setResult(undefined)}} placeholder="All pages"/></label><Button className="quiet" onClick={()=>showTool('ocr')}>Open OCR Scanner</Button></>}
      {tool==='sign'&&<>
       {(['x','y','size'] as const).map(key=><label key={key}>{key==='x'?'From left (%)':key==='y'?'From top (%)':'Signature width (pt)'}<input type="range" min={key==='size'?20:0} max={key==='size'?400:100} value={mark[key]} onChange={e=>setMark({...mark,[key]:Number(e.target.value)})}/></label>)}
-      <StudioSignature add={image=>commit(pages.map((page,index)=>index===current?{...page,marks:[...page.marks??[],{...mark,kind:'image',image}]}:page))}/>
+      <StudioSignature add={image=>{commit(pages.map((page,index)=>index===current?{...page,marks:[...page.marks??[],{...mark,kind:'image',image,signature:true}]}:page));setFailure('');setNotice('Signature placed on page '+(current+1)+'. Prepare output to preview it.')}}/>
       <small>Visible signature only. Prepare output to preview its position.</small>
      </>}
      {tool==='crop'&&<>
@@ -658,6 +685,6 @@ export function PdfWorkspace(){
    </Panel>
   </div>}
   {outputPreview&&<Panel className="stack"><h3>Output preview</h3><div className="studio-pdf-canvas"><PagePreview source={outputPreview} page={Math.min(current,outputPreview.count-1)} turn={0}/></div></Panel>}
-  {notice&&<p role="status">{notice}</p>}{failure&&<p role="alert">{failure}</p>}
+
  </section>;
 }

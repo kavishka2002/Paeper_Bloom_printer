@@ -1,3 +1,4 @@
+import {ticketPdf} from '../../packages/printing/ticket-pdf';
 import {compressStudioPdf,exportStudioPages,packageStudioBatch,packageStudioImages,studioImagesToPdf} from '../../packages/printing/studio-pages';
 import {removeStudioBackground,studioBackdropPixelLimit} from '../../packages/printing/studio-background';
 import {enhancePixels,sharpenPixels} from '../../packages/printing/image-processing';
@@ -23,6 +24,7 @@ async function backdrop(bytes:Uint8Array,{background,tolerance,clarity,remove,fl
 }
 
 export type StudioRequest=
+ |{operation:'tickets';args:Parameters<typeof ticketPdf>}
  |{operation:'pages';args:Parameters<typeof exportStudioPages>}
  |{operation:'compress';args:Parameters<typeof compressStudioPdf>}
  |{operation:'image-to-pdf';args:Parameters<typeof studioImagesToPdf>}
@@ -32,7 +34,8 @@ export type StudioRequest=
 
 self.onmessage=async({data}:{data:StudioRequest})=>{
   try{
-    const result=data.operation==='compress'?await compressStudioPdf(...data.args):
+    const result=data.operation==='tickets'?await ticketPdf(...data.args):
+      data.operation==='compress'?await compressStudioPdf(...data.args):
       data.operation==='image-to-pdf'?await studioImagesToPdf(...data.args):
       data.operation==='pdf-to-images'?packageStudioImages(...data.args):
       data.operation==='batch'?packageStudioBatch(...data.args):

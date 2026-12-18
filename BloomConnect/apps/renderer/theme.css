@@ -1,17 +1,14 @@
 :root {
-  --bg:#eff3ff; --surface:#fff; --text:#172241; --muted:#4e5c7c; --line:#d7dff2; --soft:#e7edff;
-  --accent:#25478e; --green:#087354; --nav:#101a38; --primary:#345cb5;
-  --shadow:0 5px 18px #23356514; --focus:#6349b0;
+  --nav:#101a38; --primary:#345cb5;
   --gradient:linear-gradient(110deg,#155393,#404fb2 60%,#6938a3);
   --action-gradient:linear-gradient(110deg,#1b4388,#443e9d 72%,#6333a1);
   --secondary-gradient:linear-gradient(115deg,#74ddf6,#53a7ef);
   --success-gradient:linear-gradient(115deg,#10b981,#059669);
   --warm-gradient:linear-gradient(115deg,#f59e0b,#f97316);
-  --green-tint:#e6f8f0; --warm-tint:#fff2de; --warm-text:#815019; --chat:#f0f3ff; --sent:#e8eaff;
   --radius:12px; --gap:14px; --speed:180ms;
   color:var(--text); background:var(--bg);
 }
-:root[data-theme="dark"], .setup {
+:root, .setup {
   --bg:#0a1025; --surface:#141e38; --text:#edf3ff; --muted:#b7c4e1; --line:#34466a; --soft:#202d50;
   --accent:#8de9ff; --green:#7de1b9; --focus:#8de9ff; --shadow:0 7px 18px #0002;
   --green-tint:#1a3c38; --warm-tint:#422f26; --warm-text:#ffd096; --chat:#0e1730; --sent:#26284e;
@@ -50,7 +47,7 @@ input[role="switch"]:checked::before {transform:translateX(14px)}
 .badge[data-tone="success"] {background:var(--green-tint);color:var(--green)}
 .badge[data-tone="warn"] {background:var(--warm-tint);color:var(--warm-text)}
 .badge[data-tone="danger"] {background:#ffe7eb;color:#8f2237}
-:root[data-theme="dark"] .badge[data-tone="danger"] {background:#492539;color:#ffc0cc}
+:root .badge[data-tone="danger"] {background:#492539;color:#ffc0cc}
 .app-shell {grid-template-columns:224px minmax(0,1fr)}
 .app-shell[data-collapsed="true"] {grid-template-columns:68px minmax(0,1fr)}
 .sidebar {padding:12px 10px;gap:12px;color:#edf3ff;background:linear-gradient(170deg,#17264a,#0d1530 65%);border-right:1px solid #2f4066;scrollbar-width:thin;scrollbar-color:#53648b transparent}
@@ -448,7 +445,7 @@ button.stat-card:hover,.document-card:hover {transform:translateY(-2px)}
 @keyframes revenue-enter {from{transform:scaleY(.2);opacity:.35}to{transform:scaleY(1);opacity:1}}
 .hero::after {animation:hero-accent-in 380ms ease-out both}
 @keyframes hero-accent-in {from{opacity:0;transform:translateX(14px) rotate(-17deg)}to{opacity:1;transform:translateX(0) rotate(-17deg)}}
-:root[data-theme="dark"] .toast.error {color:#ffc0cc}
+:root .toast.error {color:#ffc0cc}
 @media(prefers-reduced-motion:reduce){
   .sidebar .nav-item:hover svg,button.stat-card:hover,.document-card:hover {transform:none}
   .hero::after,.revenue-chart .chart-track i {animation:none}
@@ -571,3 +568,152 @@ dialog[aria-label="PDF Print Preview"][open] {animation:quick-pdf-enter 180ms ea
 .chat-photo-grid .chat-message-content {min-width:0;padding:6px;border:1px solid var(--line);border-radius:8px}
 .chat-photo-grid .chat-photo-thumbnail {width:100%}
 .chat-photo-grid .chat-photo-thumbnail .file-thumbnail {width:100%;height:110px;object-fit:cover}
+
+/* Keep the actual output sheet beside the controls while editing. */
+.studio-workspace.photo-studio-workspace {grid-template-columns:clamp(205px,18vw,300px) minmax(0,1fr)}
+.photo-review-panel {display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,.92fr);gap:16px;align-items:start;overflow:visible}
+.photo-live-controls,.photo-live-controls>* {min-width:0}
+.photo-live-controls .form-grid {grid-template-columns:repeat(auto-fit,minmax(min(154px,100%),1fr))}
+.photo-live-controls .actions {flex-wrap:wrap}
+.photo-preview-display {padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.live-sheet,.photo-settings-preview,.photo-editor-popup>div:first-child {
+ position:sticky;top:68px;align-self:start;min-width:0;max-height:calc(100dvh - 84px);overflow:auto;overflow-wrap:anywhere
+}
+.live-sheet .preview-stage canvas {max-height:clamp(160px,calc(100dvh - 340px),66dvh)}
+.live-sheet .preview-stage {max-height:calc(100dvh - 270px)}
+.photo-settings-preview,.photo-editor-popup>div:first-child,.quick-pdf-workspace>.live-sheet {top:0;max-height:calc(94dvh - 110px)}
+.studio-workspace.batch-pdf-workspace .batch-pdf-actions {position:static}
+@media(max-width:1250px){
+ .studio-workspace.photo-studio-workspace {grid-template-columns:minmax(0,1fr)}
+ .photo-selection-panel .photo-library {max-height:24vh}
+ .studio-workspace.batch-pdf-workspace {grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ .batch-pdf-workspace>.panel:first-child {grid-column:1/-1}
+}
+@media(max-width:900px){
+ .photo-review-panel,.studio-workspace.batch-pdf-workspace {grid-template-columns:minmax(0,1fr)}
+ .photo-preview-display,.studio-workspace>.live-sheet {grid-column:1;grid-row:1;z-index:2;max-height:38dvh}
+ .batch-pdf-workspace>.live-sheet {grid-row:2}
+ .live-sheet .preview-stage canvas {max-height:21dvh}
+}
+
+/* WhatsApp inbox */
+.whatsapp-inbox {
+ --green:#67efb4;--line:#2a395d;--muted:#a5b6d6;
+ color:var(--text);accent-color:var(--accent)
+}
+.whatsapp-inbox .inbox-layout {padding:0;grid-template-columns:clamp(260px,29%,380px) minmax(0,1fr);background:var(--surface)}
+.inbox-heading,.inbox-search {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.inbox-heading h2 {font-size:19px;letter-spacing:-.5px}
+.inbox-heading .button {min-height:30px;background:var(--soft);color:var(--accent);border:0;font-size:11px}
+.inbox-search {position:relative}
+.inbox-search svg {position:absolute;left:11px;color:var(--muted)}
+.inbox-search input {width:100%;padding-left:34px;background:var(--bg);border-radius:12px}
+.whatsapp-inbox .check {font-size:12px;color:var(--muted)}
+.whatsapp-inbox input[type=checkbox] {accent-color:var(--green)}
+.whatsapp-inbox .conversation-list>.padded {padding:15px;gap:11px}
+.whatsapp-inbox .conversation {padding:12px 10px;gap:11px;background:transparent;border:1px solid transparent;border-radius:12px;width:calc(100% - 16px);margin:3px 8px;transition:background .2s,box-shadow .2s}
+.whatsapp-inbox .avatar {width:42px;height:42px;flex-basis:42px;border-radius:50%;background:linear-gradient(135deg,#24416b,#303365);color:#a9e6ff;border:1px solid #435984;overflow:hidden}
+.whatsapp-inbox .avatar img {width:100%;height:100%;object-fit:cover}
+.chat-summary,.chat-meta {display:grid;gap:5px;min-width:0}
+.chat-summary strong,.chat-summary small {white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block}
+.chat-summary strong {font-size:13px;font-weight:600}
+.chat-summary small {font-size:12px;color:var(--muted)}
+.chat-meta {justify-items:end;color:var(--muted);font-size:10.5px;white-space:nowrap}
+.whatsapp-inbox .conversation[data-unread=true] {background:#152943}
+.whatsapp-inbox .conversation[data-unread=true] :is(strong,time) {color:var(--green);font-weight:700}
+.whatsapp-inbox .conversation[data-unread=true] small {color:#d4e4fa}
+.whatsapp-inbox .unread-count {background:var(--green);color:#062219;font-weight:800;height:19px;min-width:19px}
+.whatsapp-inbox .conversation:hover {background:#1c2c50}
+.whatsapp-inbox .conversation.selected {background:linear-gradient(110deg,#213e78,#302b61);border-color:#485ba0;box-shadow:inset 3px 0 var(--accent)}
+.whatsapp-inbox .chat-title {padding:12px 17px;gap:12px}
+.whatsapp-inbox .chat-title p {font-size:12px;color:var(--muted)}
+.whatsapp-inbox .chat-history {padding:18px clamp(14px,3vw,50px);gap:9px;background-color:var(--chat);background-image:radial-gradient(#627bb52b .7px,transparent .9px),radial-gradient(ellipse at 95% 0%,#433f8a33,transparent 65%);background-size:22px 22px,100% 100%}
+.whatsapp-inbox .bubble {background:#192745;border:1px solid #2c4066;padding:9px 13px;box-shadow:0 2px 5px #0002;max-width:min(84%,680px);line-height:1.55;transition:background .25s}
+.whatsapp-inbox .bubble.outgoing {background:linear-gradient(115deg,#254684,#413b85);border-color:#4759a0}
+.whatsapp-inbox .bubble[data-unread=true] {background:#193650;border-left:3px solid var(--green)}
+.whatsapp-inbox .message-stamp {display:flex;justify-content:flex-end;align-items:center;gap:5px;font-size:10.5px;color:#c0d0ed;line-height:1.2}
+.delivery {display:inline-flex;vertical-align:middle;color:#c0d0ed}
+.chat-summary .delivery {margin-right:4px}
+.delivery[data-status=read],.message-stamp>span:not(.delivery) {color:#67ffb7}
+.whatsapp-inbox .composer {padding:12px 16px;gap:10px}
+.whatsapp-inbox .composer input {flex:1;min-width:0;background:var(--bg);border-radius:13px;padding:11px 16px}
+.whatsapp-inbox .composer .button {border-radius:13px;padding:10px 18px;background:var(--gradient);color:white;font-weight:750}
+.whatsapp-inbox .composer .button:disabled {background:var(--soft);color:var(--muted)}
+.inbox-heading h2,.chat-filters,.chat-filters button {display:flex;align-items:center;gap:8px}
+.inbox-heading svg {color:var(--accent)}
+.chat-filters button {padding:5px 12px;border-radius:20px;border:1px solid var(--line);color:var(--muted);font-size:12px;font-weight:600}
+.chat-filters button:is(:hover,[aria-pressed=true]) {background:#253967;color:var(--accent);border-color:#405f99}
+.chat-filters span {color:var(--green);font-variant-numeric:tabular-nums}
+.whatsapp-inbox .conversation-list {background:#101a32;scrollbar-width:thin}
+.whatsapp-inbox .conversation-list>.padded {background:#101a32;margin-bottom:6px}
+.whatsapp-inbox .conversation:nth-child(3n) .avatar {background:#373069;color:#d7c8ff;border-color:#53498a}
+.whatsapp-inbox .conversation:nth-child(3n+1) .avatar {background:#143954;color:#8de9ff;border-color:#285573}
+.whatsapp-inbox .chat-title {flex-wrap:wrap;background:var(--surface)}
+.whatsapp-inbox .chat-title>div:not(.actions) {overflow-wrap:anywhere;min-width:0;flex:1 1 115px}
+.whatsapp-inbox .chat-title-actions {flex-wrap:wrap;gap:8px}
+.whatsapp-inbox .quick-pdf-toggle {display:flex;align-items:center;gap:7px;padding:5px 6px;cursor:pointer}
+.quick-pdf-toggle input[type=checkbox] {appearance:none;width:29px;height:17px;border:1px solid #465a81;border-radius:12px;background:#253453;display:grid;align-items:center;padding:2px}
+.quick-pdf-toggle input::before {content:"";width:11px;height:11px;border-radius:50%;background:#bfceec;transition:transform .15s}
+.quick-pdf-toggle input:checked {background:#286c66;border-color:#42cb9e}
+.quick-pdf-toggle input:checked::before {transform:translateX(12px);background:#91ffcf}
+.whatsapp-inbox .chat-date time {color:#c7d6f5}
+.whatsapp-inbox .chat-unread-divider {background:transparent;border:none;display:flex;align-items:center;gap:10px}
+.chat-unread-divider::before,.chat-unread-divider::after {content:"";height:1px;flex:1;background:#39706b}
+.whatsapp-inbox .composer {background:var(--surface)}
+.whatsapp-inbox .composer input:focus {border-color:var(--accent);box-shadow:0 0 0 3px #70ccff18}
+body:has(.license-status-button) .whatsapp-inbox .composer {padding-right:12rem}
+body:has(.whatsapp-inbox) .license-status-button {font-size:12px;bottom:1.5rem;max-width:10.5rem}
+@media(max-width:1150px){
+ .whatsapp-inbox .chat-title-actions {width:100%;justify-content:flex-start}
+ .whatsapp-inbox .chat-title {gap:6px}
+ .whatsapp-inbox .chat-title-actions .button {font-size:11px;padding:6px}
+}
+
+/* Attachment previews and print proof controls */
+.chat-message-file:has(.chat-asset) {display:flex;flex-wrap:wrap;align-items:center;gap:6px;max-width:100%;width:min(320px,52vw);margin-block:6px}
+.chat-message-file:has(.chat-asset)>.actions {display:contents}
+.chat-message-file .chat-pdf-pick {order:2;flex-basis:100%}
+.chat-message-file .button {min-height:30px;padding:5px 9px;font-size:11px}
+.chat-asset {display:grid;grid-template-columns:minmax(0,1fr);width:100%;overflow:hidden;border-radius:12px;border:1px solid #41557e;background:#101d38;text-align:left}
+.chat-asset:hover,.chat-asset:focus-visible {border-color:var(--accent);box-shadow:0 0 0 2px #7ae6ff21}
+.asset-stage {position:relative;display:grid;place-items:center;isolation:isolate;background:radial-gradient(ellipse at 50% 10%,#24375c,#0a1228);height:clamp(165px,28vh,280px);overflow:hidden}
+.chat-asset .asset-stage .file-thumbnail {position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:0;background:transparent;transition:opacity .2s}
+.chat-asset[data-pdf=true] .file-thumbnail {padding:12px;filter:drop-shadow(0 5px 8px #0005)}
+.asset-type,.asset-expand {position:absolute;display:flex;align-items:center;gap:5px;top:9px;padding:6px 8px;border:1px solid #ffffff26;border-radius:8px;background:#101d3aec;color:#bcf4ff;font-size:11px;font-weight:700}
+.asset-type {left:9px}
+.chat-asset[data-pdf=true] .asset-type {background:#792e47;color:#fff1f5}
+.asset-expand {right:9px;padding:6px;color:#fff}
+.asset-caption {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;font-size:12px}
+.asset-caption strong {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.asset-caption small {flex:none;margin:0;font-size:10px}
+.chat-photo-grid .asset-stage {height:150px}
+.chat-photo-grid .chat-message-file:has(.chat-asset) {width:100%}
+.chat-photo-grid .asset-caption {padding:8px}
+.chat-photo-grid .asset-type {display:none}
+.preview:is(.document-viewer,.sheet-viewer) {width:100%;padding:12px;gap:12px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(150deg,#172443,#0c152c)}
+.preview:is(.document-viewer,.sheet-viewer) .preview-stage {border-radius:8px;background:radial-gradient(#61749b38 .8px,transparent 1px) 0 0/15px 15px,#091125;box-shadow:inset 0 1px 8px #030a1c66}
+.document-viewer .preview-stage {padding:14px}
+.preview:is(.document-viewer,.sheet-viewer) canvas {box-shadow:0 6px 18px #01071588}
+.attachment-viewer .preview-stage {max-height:58dvh}
+.attachment-viewer .preview-stage canvas {max-height:52dvh}
+.document-toolbar,.sheet-viewer .preview-controls {background:#0b142b;border:1px solid #324364;padding:5px;border-radius:12px;max-width:100%}
+.document-toolbar button,.sheet-viewer .preview-controls button {min-height:30px;padding:5px 8px;border:1px solid transparent;border-radius:8px;background:#203159;color:#dceaff}
+.document-toolbar button:hover:not(:disabled),.sheet-viewer .preview-controls button:hover:not(:disabled) {background:#314881;color:var(--accent)}
+.document-toolbar select,.sheet-viewer .preview-controls select {width:auto;min-height:30px;padding-block:4px;font-size:12px}
+.page-stepper {display:flex;align-items:center;gap:9px;font-size:12px;font-variant-numeric:tabular-nums}
+
+dialog.print-result{--result:#65edbd;width:min(420px,90vw);margin:auto;padding:26px;background:linear-gradient(140deg,#192947,#10192f);color:#eef5ff;border:1px solid #395077;border-top:4px solid var(--result);border-radius:18px;box-shadow:0 24px 80px #0008}
+dialog.print-result.failed{--result:#ff9ba7}
+dialog.print-result::backdrop{background:#050b1c99}
+dialog.print-result h2{margin:0 0 18px;color:var(--result)}
+dialog.print-result p{color:#c4d3eb;white-space:pre-line;max-height:45vh;overflow:auto;overflow-wrap:anywhere}
+dialog.print-result button{display:block;margin:20px 0 0 auto;padding:10px 28px;background:var(--result);color:#10192f;border:0;border-radius:10px;font-weight:700;cursor:pointer}
+
+button[data-blocked="true"]{background:#362d25;color:#ffda98;border:1px solid #976832;cursor:help}
+button[data-blocked="true"]::after{content:"?";border:1px solid currentColor;border-radius:50%;width:18px;line-height:18px;text-align:center}
+
+.pdf-print-progress:popover-open{position:fixed;inset:16px 0 auto;margin:0 auto;box-sizing:border-box;width:min(500px,94vw);padding:16px 20px;border:1px solid #496286;border-radius:14px;background:#10223f;color:#eff6ff;box-shadow:0 8px 30px #030b2055;font-size:14px;pointer-events:none}
+.pdf-print-progress progress{display:block;width:100%;height:10px;margin:10px 0;accent-color:#36d9aa}
+.pdf-print-progress>div{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#c7dcf8}
+.pdf-print-progress [role=alert]{white-space:normal;overflow-wrap:anywhere;color:#ffb1b9;max-height:12vh;overflow-y:auto;pointer-events:auto}
+.pdf-print-progress [role=alert]>div{margin-top:6px}

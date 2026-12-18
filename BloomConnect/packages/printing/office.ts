@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {extname,join} from 'node:path';
 import {TextDecoder} from 'node:util';
@@ -17,20 +17,17 @@ export function officeDocument(name:string,bytes:Buffer){
  return {extension,mime:extension==='txt'?'text/plain':'application/x-bloom-office-'+extension};
 }
 
-export async function convertOfficeDocument(script:string,input:string,mode:'pages'|'notes'|'outline',includeHidden:boolean){
+export async function convertOfficeDocument<T>(script:string,input:string,mode:'pages'|'notes'|'outline',includeHidden:boolean,store:(output:string)=>Promise<T>){
  if(process.platform!=='win32')throw new Error('Office conversion requires Microsoft Office on Windows.');
  const folder=await mkdtemp(join(tmpdir(),'bloom-office-'));
  try{
   const output=join(folder,'converted.pdf'),request=join(folder,'request.json');
   await writeFile(request,JSON.stringify({input,output,mode,includeHidden}),'utf8');
   await new Promise<void>((resolve,reject)=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',script,'-InputFile',request],
-   {windowsHide:true,timeout:90000,maxBuffer:1024*1024,encoding:'utf8'},(error,_,stderr)=>error
+   {windowsHide:true,timeout:600000,maxBuffer:1024*1024,encoding:'utf8'},(error,_,stderr)=>error
     ?reject(new Error(error.killed?'Office conversion timed out. Check for an Office dialog or save a PDF from Office.':
       stderr.split(/\r?\n/).find(line=>line.trim())?.trim().slice(0,400)||'Office could not convert the document. Open it in Office and export it to PDF.'))
     :resolve()));
-  if((await stat(output)).size>32*1024*1024)throw new Error('The converted PDF exceeds 32 MB. Split the source document.');
-  const bytes=await readFile(output);
-  if(bytes.subarray(0,5).toString()!=='%PDF-')throw new Error('Office did not generate a valid PDF.');
-  return bytes;
+  return await store(output);
  }finally{await rm(folder,{recursive:true,force:true})}
 }

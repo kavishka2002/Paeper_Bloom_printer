@@ -167,3 +167,25 @@ test('PDF Studio processes a 500-page document in stable order',async()=>{
  assert.equal(document.getPage(0).getWidth(),699);
  assert.equal(document.getPage(499).getWidth(),200);
 });
+
+test('Studio OCR loads bundled English and Sinhala and produces a searchable PDF',async()=>{
+ const local={exports:{}};
+ const code=buildSync({entryPoints:['apps/desktop/studio-local.ts'],bundle:true,write:false,platform:'node',format:'cjs',packages:'external'}).outputFiles[0].text;
+ new Function('module','exports','require','__dirname',code)(local,local.exports,require,resolve('dist'));
+ const bytes=await require('sharp')(Buffer.from('<svg width="1200" height="220"><rect width="1200" height="220" fill="white"/><text font-family="Arial" font-size="90" x="60" y="150">BLOOM STUDIO</text></svg>')).png().toBuffer();
+ const recognized=await local.exports.recognizeStudioScan(bytes,'eng+sin');
+ assert.match(recognized.text,/BLOOM/i);
+ assert.equal((await PDFDocument.load(recognized.pdf)).getPageCount(),1);
+});
+
+test('Studio protects a PDF and requires the owner password to unlock it',{skip:process.platform!=='win32'},async()=>{
+ const local={exports:{}};
+ const code=buildSync({entryPoints:['apps/desktop/studio-local.ts'],bundle:true,write:false,platform:'node',format:'cjs',packages:'external'}).outputFiles[0].text;
+ new Function('module','exports','require','__dirname',code)(local,local.exports,require,resolve('dist'));
+ const pdf=await PDFDocument.create();pdf.addPage();
+ const options={mode:'protect',printing:'full',password:'test-reader',owner:'test-owner',bytes:await pdf.save()};
+ const bytes=await local.exports.secureStudioPdf(options);
+ await assert.rejects(local.exports.secureStudioPdf({...options,mode:'unlock',bytes,owner:options.password}),/owner/);
+ const restored=await local.exports.secureStudioPdf({...options,mode:'unlock',bytes});
+ assert.equal((await PDFDocument.load(restored)).getPageCount(),1);
+});

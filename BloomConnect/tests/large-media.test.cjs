@@ -121,3 +121,21 @@ test('PDF.js reads a large local file by range and lays selected pages out as a 
   }finally{await task.destroy()}
  }finally{await rm(dir,{recursive:true,force:true})}
 });
+
+test('large Word and PowerPoint downloads retain the right conversion type',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'bloom-large-office-'));
+ try{
+  for(const ext of ['doc','docx','ppt','pptx']){
+   const path=join(dir,ext+'.tmp');
+   const file=await open(path,'wx');
+   try{
+    await file.write(Buffer.from(ext.endsWith('x')?'504b0304':'d0cf11e0a1b11ae1','hex'));
+    await file.truncate(35*1024**2);
+   }finally{await file.close()}
+   const type=await identifyLargeMedia(path,'Original.'+ext.toUpperCase());
+   assert.equal(type.extension,ext);
+   assert.equal(type.needsConversion,true);
+   await assert.rejects(identifyLargeMedia(path,'Wrong.pdf'));
+  }
+ }finally{await rm(dir,{recursive:true,force:true})}
+});

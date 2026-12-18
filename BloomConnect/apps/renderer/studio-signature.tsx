@@ -10,8 +10,9 @@ export function StudioSignature({add}:{add:(bytes:Uint8Array)=>void}){
   return [(event.clientX-box.left)*event.currentTarget.width/box.width,(event.clientY-box.top)*event.currentTarget.height/box.height] as const;
  }
  async function useCanvas(source:HTMLCanvasElement){
-  const blob=await new Promise<Blob|null>(resolve=>source.toBlob(resolve,'image/png'));
-  if(blob)add(new Uint8Array(await blob.arrayBuffer()));
+  // Commit the bounded signature canvas before a subsequent Prepare click.
+  const encoded=source.toDataURL('image/png').split(',')[1];
+  add(Uint8Array.from(atob(encoded),char=>char.charCodeAt(0)));
  }
  return <div className="stack">
   <canvas className="studio-sign-pad" aria-label="Draw signature" width={480} height={150} ref={canvas}

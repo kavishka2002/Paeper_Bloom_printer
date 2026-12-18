@@ -2,11 +2,11 @@ import {create} from 'zustand';
 
 type WorkspaceValues={
  view:string;
+ ticketArtwork:string;
  photoStudio:boolean;
  photoDraft:string[];
  lightenPhotoDraft:boolean;
  search:string;
- dark:boolean;
  attachment:string;
  scannerAttachment:string;
  pdfPrintAttachment:string;
@@ -18,8 +18,8 @@ type WorkspaceValues={
 };
 
 export const useWorkspace=create<WorkspaceValues&{set:(values:Partial<WorkspaceValues>)=>void}>(set=>({
- view:'Dashboard',photoStudio:false,photoDraft:[],lightenPhotoDraft:false,search:'',
- dark:localStorage.getItem('theme')==='dark',attachment:'',scannerAttachment:'',
+ view:'Dashboard',ticketArtwork:'',photoStudio:false,photoDraft:[],lightenPhotoDraft:false,search:'',
+ attachment:'',scannerAttachment:'',
  pdfPrintAttachment:'',pdfBatchDraft:[],autoPdfPrint:localStorage.getItem('autoPdfPrint')!=='off',
  job:'',customer:'',orderScope:'all',set
 }));

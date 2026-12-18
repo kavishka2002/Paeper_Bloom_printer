@@ -1,4 +1,4 @@
-import {isVirtualPrinter} from '../../packages/printing/capabilities';
+import {isVirtualPrinter,preferredPaperPrinter} from '../../packages/printing/capabilities';
 import {createContext,useContext,useState,type ReactNode} from 'react';
 import {Inbox} from 'lucide-react';
 import type {Bridge,Snapshot,Printer,Operation,Input,Job} from '../../packages/shared/contracts';
@@ -21,12 +21,23 @@ export const orderStatusLabels:Record<Job['status'],string>={
 };
 export function Empty({title,children}:{title:string;children?:ReactNode}){return <div className="empty"><span><Inbox size={22}/></span><strong>{title}</strong>{children}</div>}
 export function Table({headers,children}:{headers:string[];children:ReactNode}){return <div className="table-wrap"><table><thead><tr>{headers.map((h,i)=><th key={i}>{h}</th>)}</tr></thead><tbody>{children}</tbody></table></div>}
+// A virtual destination is used only after an explicit selection in the current form.
+export function usePaperPrinter(saved:string,lastKey:string){
+ const {printers,data}=useData();
+ const [choice,setChoice]=useState<string>();
+ const [preferred,setPreferred]=useState(saved);
+ const suggested=preferredPaperPrinter(printers,preferred,localStorage.getItem(lastKey)||'',data.settings?.printer||'');
+ const restore=(name:string)=>{setPreferred(name);setChoice(undefined)};
+ const printer=choice??suggested;
+ return {printer,select:setChoice,restore,suggested};
+
+}
 export function PrinterSelect({value,change,labelOutput=false}:{value:string;change:(value:string)=>void;labelOutput?:boolean}){
  const {printers}=useData();
  return <select aria-label="Printer" value={value} onChange={e=>change(e.target.value)}>
   <option value="">Select a printer</option>
   {value&&!printers.some(p=>p.name===value)&&<option value={value} disabled>{value} (unavailable)</option>}
-  {printers.map(p=><option key={p.name} value={p.name}>{p.displayName||p.name}{p.isDefault?' (default)':''}{labelOutput&&isVirtualPrinter(p.name)?' (virtual)':''}</option>)}
+  {printers.map(p=><option key={p.name} value={p.name}>{p.displayName||p.name}{p.isDefault?' (default)':''}{labelOutput&&(isVirtualPrinter(p.name)||isVirtualPrinter(p.displayName))?' (virtual)':''}</option>)}
  </select>;
 }
 export function PrinterPropertiesButton({printer,disabled=false,onClose}:{printer:string;disabled?:boolean;onClose?:()=>void}){

@@ -1,5 +1,5 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');const {buildSync}=require('esbuild');
-const code=buildSync({stdin:{contents:"export * from './packages/printing/plan';export * from './packages/printing/duplex';export * from './packages/printing/image-processing';export * from './packages/printing/photo-pricing';export * from './packages/printing/print-products';export * from './packages/printing/settings';export * from './packages/printing/raster-budget';export {canPrintWithoutCapabilities,submissionDuplex,validateSubmissionPrinter} from './packages/printing/capabilities';export {validatePrinter} from './packages/printing/windows';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text;
+const code=buildSync({stdin:{contents:"export * from './packages/printing/plan';export * from './packages/printing/duplex';export * from './packages/printing/image-processing';export * from './packages/printing/photo-pricing';export * from './packages/printing/print-products';export * from './packages/printing/settings';export * from './packages/printing/raster-budget';export {preferredPaperPrinter,canPrintWithoutCapabilities,submissionDuplex,validateSubmissionPrinter} from './packages/printing/capabilities';export {validatePrinter} from './packages/printing/windows';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text;
 const mod={exports:{}};new Function('module','exports','require',code)(mod,mod.exports,require);
 const {sharpenPixels,enhancePixels,effectiveDpi,effectivePhotoPricing,quotePhotos,photoSizeKey,planPhotos,reorderPhotoFrames,tightPhotoFrame,constrainPhotoFrame,planDocument,plannedOutput,placementGeometry,analysePixels,normalizedSettings,validatePrinter}=mod.exports;
 const base={printer:'Test',paper:'A4',copies:1,colour:false,landscape:false,duplex:'simplex',range:'',rotation:0,fit:'contain',layout:'single'};
@@ -361,4 +361,15 @@ test('named print rates select the exact stock, paper size, and side mode',()=>{
   assert.equal(policy.colour,index*100+Number(duplex)*25);
  }
  assert.equal(findPhotoPricing(rules,{paper:'A4',photoMedia:'Default',duplex:'simplex'}),undefined);
+});
+
+test('paper output ignores virtual defaults and uses a connected paper printer',()=>{
+ const choose=mod.exports.preferredPaperPrinter;
+ const device=(name,isDefault=false)=>({name,displayName:name,isDefault});
+ const virtual=[device('Microsoft Print to PDF',true),device('AnyDesk Printer'),device('OneNote (Desktop)')];
+ assert.equal(choose(virtual,'Microsoft Print to PDF'),'');
+ const devices=[...virtual,device('USB printer'),device('Network printer')];
+ assert.equal(choose(devices,'Microsoft Print to PDF'),'USB printer');
+ assert.equal(choose(devices,'Microsoft Print to PDF','Network printer'),'Network printer');
+ assert.equal(choose([...devices,device('Shop copier',true)]),'Shop copier');
 });

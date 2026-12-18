@@ -1,14 +1,14 @@
 import {maxOrderFiles} from '../../packages/printing/limits';
 import {issueReference,serveReference} from './document-protocol';
 import {mkdirSync} from 'node:fs';
-import {queryCapabilities,openPrinterDialog,windowsBridge} from '../../packages/printing/windows';
+import {installedPrinters,queryCapabilities,openPrinterDialog,windowsBridge} from '../../packages/printing/windows';
 import {canPrintWithoutCapabilities,isFileOutputPrinter,isPdfPrinter,isVirtualPrinter,submissionDuplex,validateSubmissionPrinter} from '../../packages/printing/capabilities';
 import {normalizedSettings,type ManualFeedProfile} from '../../packages/printing/settings';
 import {driverDuplex,duplexEdge,isManualDuplex} from '../../packages/printing/duplex';
 import {orientedPaper} from '../../packages/printing/plan';
 import {paperDimensions} from '../../packages/printing/paper';
 import {paperSizes} from '../../packages/printing/calculation';
-import {app,BrowserWindow,clipboard,dialog,ipcMain,safeStorage,session,protocol,net,shell} from 'electron';
+import {app,nativeTheme,BrowserWindow,clipboard,dialog,ipcMain,safeStorage,session,protocol,net,shell} from 'electron';
 import {startAppUpdates} from './app-updates';
 import {openLicensePurchase,performSupportAction} from '../../packages/shared/support';
 import {fork,type ChildProcess} from 'node:child_process';
@@ -48,7 +48,7 @@ function engine<T=unknown>(operation:string,input:unknown):Promise<T>{
     const worker=child;
     if(!worker?.connected||suspendingEngine){reject(new Error('The background engine is restarting.'));return}
     const id=++sequence;
-    const timeout=setTimeout(()=>{awaiting.delete(id);reject(new Error('The engine took too long. Check the current status before retrying.'))},120000);
+    const timeout=setTimeout(()=>{awaiting.delete(id);reject(new Error('The engine took too long. Check the current status before retrying.'))},operation==='retryMedia'||operation==='webSync'?60*60_000:operation==='convertDocument'||operation==='importLocal'?12*60_000:120000);
     awaiting.set(id,{resolve:value=>resolve(value as T),reject,timeout});
     worker.send({id,operation,input},error=>{if(error){clearTimeout(timeout);awaiting.delete(id);reject(new Error('The engine is unavailable.'))}});
   });
@@ -258,11 +258,12 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
   ]);
   // The Windows capability query already verifies the selected printer.
   if(capabilities?.name!==input.printer){
-    const printers=await main.webContents.getPrintersAsync();
+    const printers=await installedPrinters(()=>main.webContents.getPrintersAsync());
     if(!printers.some(printer=>printer.name===input.printer))throw new Error('Select an available Windows printer.');
   }
   if(isPdfPrinter(input.printer,capabilities?.driver))throw new Error('Use Save as PDF for the Microsoft Print to PDF device.');
   const fileOutput=isFileOutputPrinter(capabilities?.port??'');
+  if(fileOutput)throw new Error('This device saves files. Select a paper printer in Windows.');
   const virtual=isVirtualPrinter(input.printer)||isVirtualPrinter(capabilities?.driver??'')||fileOutput;
   if(test&&virtual)throw new Error('Select a physical printer to test double-sided output.');
   const outputMode=submissionDuplex(verified.duplex,virtual,capabilities?.duplex??false);
@@ -352,10 +353,10 @@ async function submitPrintOrder(input:Input<'print'>,firstWindow:ReturnType<type
     for(const copies of runs){
       requireLicense();
       await new Promise<void>((resolve,reject)=>{
-        const timer=fileOutput?undefined:setTimeout(()=>reject(new Error('Windows did not confirm submission in time. Check the Windows print queue and printer output before retrying.')),60_000);
+        const timer=setTimeout(()=>reject(new Error('Windows did not confirm submission in time. Check the Windows print queue and printer output before retrying.')),60_000);
         try{
           attempted=true;
-          win.webContents.print({silent:!fileOutput,deviceName:input.printer,landscape,color:colour,copies,collate:copies>1,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>{
+          win.webContents.print({silent:true,deviceName:input.printer,landscape,color:colour,copies,collate:copies>1,duplexMode,pageSize,margins:{marginType:'none'},printBackground:true},(success,reason)=>{
             clearTimeout(timer);
             if(success)resolve();
             else reject(new Error(reason||'Windows did not confirm submission.'));
@@ -445,6 +446,7 @@ async function savePreparedPdf(input:Input<'savePrintPdf'>){
 if(process.env.BLOOMCONNECT_SMOKE_DIR){mkdirSync(process.env.BLOOMCONNECT_SMOKE_DIR,{recursive:true});app.setPath('userData',process.env.BLOOMCONNECT_SMOKE_DIR)}
 if(!app.requestSingleInstanceLock())app.quit();
 else void app.whenReady().then(async()=>{
+  nativeTheme.themeSource='dark';
   if(process.env.BLOOMCONNECT_SMOKE_DIR)app.setPath('userData',process.env.BLOOMCONNECT_SMOKE_DIR);
   app.setName('BloomConnect');
   if(process.platform==='win32')app.setAppUserModelId('lk.bloomconnect.desktop');
@@ -511,6 +513,11 @@ else void app.whenReady().then(async()=>{
     await view?.waitForData;
     return view?.data;
   });
+  ipcMain.on('bloom:print-file',(event,file:unknown)=>{
+    const data=printViews.get(event.sender.id)?.data as {input?:{id:string};files?:{id:string}[]}|undefined;
+    if(data?.input?.id&&typeof file==='string'&&data.files?.some(item=>item.id===file)&&!main.isDestroyed())
+      main.webContents.send('bloom:print-file',data.input.id,file);
+  });
   ipcMain.on('bloom:print-ready',(event,error:unknown)=>{if(typeof error==='string')printViews.get(event.sender.id)?.ready(error.slice(0,500))});
   ipcMain.handle('bloom:call',async(event,operation:unknown,data:unknown)=>{
     if(typeof operation!=='string'||!Object.hasOwn(schemas,operation))throw new Error('Invalid operation.');
@@ -529,7 +536,7 @@ else void app.whenReady().then(async()=>{
     switch(op){
       case 'appInfo':return {version:app.getVersion()};
       case 'supportAction':return performSupportAction(schemas.supportAction.parse(input).action,url=>shell.openExternal(url),value=>clipboard.writeText(value));
-      case 'printers':return main.webContents.getPrintersAsync();
+      case 'printers':return installedPrinters(()=>main.webContents.getPrintersAsync());
       case 'printerCapabilities':{
         const request=schemas.printerCapabilities.parse(input);
         const settings=request.settings?normalizedSettings(request.settings):undefined;
@@ -541,7 +548,7 @@ else void app.whenReady().then(async()=>{
         await printOrder({id:'Duplex test',...request,nup:request.booklet?2:1,copies:1,colour:false,range:'',rotation:0,fit:'contain',layout:'single'},true);
         return;
       }
-      case 'printerDialog':{const request=schemas.printerDialog.parse(input);const installed=await main.webContents.getPrintersAsync();if(!installed.some(p=>p.name===request.printer))throw new Error('Select an installed printer.');return openPrinterDialog(request.printer,request.kind)}
+      case 'printerDialog':{const request=schemas.printerDialog.parse(input);const installed=await installedPrinters(()=>main.webContents.getPrintersAsync());if(!installed.some(p=>p.name===request.printer))throw new Error('Select an installed printer.');return openPrinterDialog(request.printer,request.kind)}
       case 'openPrinterSettings':return shell.openExternal('ms-settings:printers');
       case 'savePrintPdf':return savePreparedPdf(schemas.savePrintPdf.parse(input));
       case 'connect':{
@@ -605,7 +612,7 @@ else void app.whenReady().then(async()=>{
         return saveCustomerPdf('Bill-'+order.id+'.pdf',doc);
       }
       case 'saveAttachment':{
-        const file=await engine<{name:string;path:string}>('attachmentData',input);
+        const file=await engine<{name:string;path:string}>('attachmentForSave',input);
         const name=basename(file.name).replace(/[<>:"/\\|?*\x00-\x1f]/g,'_');
         const selection=await dialog.showSaveDialog(main,{defaultPath:extname(name)?name:name+extname(file.path)});
         if(!selection.filePath)return false;
@@ -667,14 +674,9 @@ else void app.whenReady().then(async()=>{
           const footer=await wait(()=>document.querySelector('.app-footer'));
           await click('076 766 0922',footer);
           await click('WhatsApp',footer);
-          const themes=[];
-          for(let i=0;i<2;i++){
-            const theme=document.documentElement.dataset.theme;
-            if(footer.scrollWidth>footer.clientWidth+1||getComputedStyle(footer).position==='fixed')throw Error('Footer does not fit compact layout');
-            themes.push(theme);
-            document.querySelector('button[aria-label="Toggle theme"]').click();
-            await wait(()=>document.documentElement.dataset.theme!==theme);
-          }
+          const themes=[document.documentElement.dataset.theme];
+          if(themes[0]!=='dark'||getComputedStyle(document.documentElement).colorScheme!=='dark'||document.querySelector('button[aria-label="Toggle theme"]'))throw Error('Expected dark mode only');
+          if(footer.scrollWidth>footer.clientWidth+1||getComputedStyle(footer).position==='fixed')throw Error('Footer does not fit compact layout');
           let rejected=false;
           try{await window.bloom.call('supportAction',{action:'whatsapp',url:'https://example.com'})}catch{rejected=true}
           if(!rejected)throw Error('Support link overrides must be rejected');
@@ -730,11 +732,11 @@ else void app.whenReady().then(async()=>{
           if(pdfDevice){
             const setValue=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;
             setValue.call(printer,pdfDevice.name);printer.dispatchEvent(new Event('change',{bubbles:true}));
-            await wait(()=>submit.textContent.includes('Save PDF')&&popup.innerText.includes('This printer creates a PDF file'),'PDF file destination action');
+            await wait(()=>submit.dataset.blocked==='true'&&submit.textContent.includes('Print Now')&&popup.innerText.includes('This printer creates a PDF file'),'PDF file destination action');
             setValue.call(printer,'');printer.dispatchEvent(new Event('change',{bubbles:true}));
-            await wait(()=>submit.textContent.includes('Print Now')&&submit.disabled,'unavailable printer action');
+            await wait(()=>submit.textContent.includes('Print Now')&&submit.dataset.blocked==='true','unavailable printer action');
           }
-          if(printer.options.length===1&&!submit.disabled)throw Error('Print enabled with no Windows printers installed');
+          if(printer.options.length===1&&submit.dataset.blocked!=='true')throw Error('Print enabled with no Windows printers installed');
           if(![...popup.querySelectorAll('button')].some(item=>item.textContent.trim()==='Save prepared PDF'))throw Error('Explicit PDF export is missing');
           popup.querySelector('button[aria-label="Close details"]').click();
           await wait(()=>!popup.isConnected,'popup close');
@@ -856,7 +858,7 @@ else void app.whenReady().then(async()=>{
           if(output.dpi!==300)throw new Error('Booklet must retain its selected 300 DPI.');
           if(output.sides!==12||!output.copiesMatch)throw new Error('The two booklet copies must each contain the same six imposed sides in order.');
           if(output.first!==result.preview)throw new Error('Preview does not match the submitted raster layout.');
-          const printers=await main.webContents.getPrintersAsync();
+          const printers=await installedPrinters(()=>main.webContents.getPrintersAsync());
           await writeFile(join(root,'advanced-print-smoke.json'),JSON.stringify({logicalPages:Number(result.selectedPages),physicalSheets:Number(result.sheets),imposedSides:output.sides/2,preparedCopies:2,renderDpi:output.dpi,previewMatchesPreparedSide:true,threeUpHandoutVerified:true,bookletWizardVerified:true,availablePrinters:printers.map(printer=>printer.name),physicalPrintingExecuted:false}));
         }finally{printWindow.close()}
       }
@@ -1093,12 +1095,11 @@ else void app.whenReady().then(async()=>{
           await size(1920,1080);await navigate('Dashboard');
           await main.webContents.executeJavaScript(`(async()=>{
             document.querySelector('button[aria-label="Collapse sidebar"]').click();
-            document.querySelector('button[aria-label="Toggle theme"]').click();
             for(let i=0;i<60;i++){
               if(document.querySelector('.app-shell').dataset.collapsed==='true'&&document.documentElement.dataset.theme==='dark')return;
               await new Promise(resolve=>setTimeout(resolve,40));
             }
-            throw new Error('Sidebar or theme toggle did not update.');
+            throw new Error('Expected a collapsed sidebar in dark mode.');
           })()`);
           await capture('1920-dashboard-dark');
           await main.webContents.executeJavaScript(`(async()=>{

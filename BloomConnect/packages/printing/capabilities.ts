@@ -3,7 +3,11 @@ import type {PrintSettings,PrintSettingsInput} from './settings';
 import type {PrinterCapabilities} from './windows';
 import {paperDimensions} from './paper';
 export function isVirtualPrinter(name:string){
-  return /OneNote|Microsoft Print to PDF|Microsoft XPS Document Writer/i.test(name);
+  return /OneNote|AnyDesk|Print to PDF|Microsoft XPS Document Writer|Adobe PDF|PDFCreator|Foxit PDF|PDF24|CutePDF|doPDF|Bullzip PDF|^Fax$/i.test(name);
+}
+export function preferredPaperPrinter(printers:readonly {name:string;displayName:string;isDefault:boolean}[],...preferences:string[]){
+  const physical=printers.filter(p=>!isVirtualPrinter(p.name)&&!isVirtualPrinter(p.displayName));
+  return preferences.find(name=>physical.some(p=>p.name===name))||physical.find(p=>p.isDefault)?.name||physical[0]?.name||'';
 }
 export function isPdfPrinter(name:string,driver?:string){
   return /Microsoft Print to PDF/i.test(name)||/Microsoft Print to PDF/i.test(driver??'');

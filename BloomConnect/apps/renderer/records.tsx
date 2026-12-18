@@ -1,6 +1,7 @@
 import {maxOrderFiles} from '../../packages/printing/limits';
 import {Fragment,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
-import {FileText,Plus,Printer,ScanLine,ShoppingBag,Users,Wallet} from 'lucide-react';
+import {useQuery} from '@tanstack/react-query';
+import {Ticket,Image as PhotoIcon,Maximize2,Download,QrCode,MessageCircle,ContactRound,UserRound,Check,CheckCheck,Send,RefreshCw,Search,FileText,Plus,Printer,ScanLine,ShoppingBag,Users,Wallet} from 'lucide-react';
 import {DetailDrawer,StatCard,Tabs} from './design';
 import type {Attachment,Customer} from '../../packages/shared/contracts';
 import {useData,Panel,Button,Badge,Table,Empty,match,money,name,stamp,orderStatusLabels} from './context';
@@ -10,14 +11,40 @@ import {ScannerDialog} from './scanner';
 import {inboxDate,inboxMessageGroups,unreadInboxMessage,visibleInboxMessage} from './inbox-messages';
 const noCount=()=>{};
 const formatBytes=(bytes:number)=>bytes>=1024**3?`${(bytes/1024**3).toFixed(2)} GB`:bytes>=1024**2?`${(bytes/1024**2).toFixed(1)} MB`:`${Math.ceil(bytes/1024)} KB`;
+function ContactAvatar({customer,account}:{customer:Customer;account?:string}){
+ const ref=useRef<HTMLSpanElement>(null),[visible,setVisible]=useState(false);
+ useEffect(()=>{
+  if(!account||!ref.current)return;
+  const observer=new IntersectionObserver(([entry])=>setVisible(entry.isIntersecting));
+  observer.observe(ref.current);
+  return ()=>observer.disconnect();
+ },[account]);
+ const {data:photo}=useQuery({queryKey:['webAvatar',account,customer.id],enabled:!!account&&visible,
+  queryFn:()=>window.bloom.call('webAvatar',{id:customer.id}),staleTime:300000,gcTime:300000,retry:false});
+ const initials=customer.name.trim().split(/\s+/).filter(word=>/^\p{L}/u.test(word)).slice(0,2).map(word=>word[0]).join('');
+ return <span ref={ref} className="avatar" aria-hidden="true">{photo?<img src={photo} alt=""/>:initials||<UserRound size={21}/>}</span>
+}
+const chatLabels:Record<string,string>={ptt:'Voice message',image:'Photo',video:'Video',audio:'Audio',document:'Document',sticker:'Sticker',call_log:'Call',album:'Photo album',groups_v4_invite:'Group invitation'};
+function Delivery({status}:{status:string}){
+ const Icon=status==='read'||status==='delivered'?CheckCheck:Check;
+ return ['sent','delivered','read','accepted'].includes(status)?<span className="delivery" data-status={status} aria-label={status} title={status}><Icon size={16}/></span>:status==='history'?null:<span>{status}</span>
+}
 export function InboxView(){
  const {data,run,refresh,error}=useData(),state=useWorkspace(),[unread,setUnread]=useState(false),[query,setQuery]=useState(''),[draft,setDraft]=useState('');
  const selectedCustomer=data.customers.find(c=>c.id===state.customer);
  const accountScoped=data.connection.mode==='web'||['Connected','API reachable'].includes(data.connection.status);
  const webConnected=data.connection.mode==='web'&&data.connection.status==='Connected';
+ const account=webConnected?data.connection.phone||'web':undefined;
  const selectedInInbox=selectedCustomer&&(!accountScoped||data.messages.some(message=>message.customer_id===selectedCustomer.id&&visibleInboxMessage(message)))?selectedCustomer:undefined;
  const latestCustomer=!selectedInInbox?data.messages.findLast(visibleInboxMessage)?.customer_id:undefined;
  const active=selectedInInbox??data.customers.find(customer=>customer.id===latestCustomer);
+ const [showLink,setShowLink]=useState(false);
+ const canStartLink=['Disconnected','Connection Failed','QR Expired'].includes(data.connection.status);
+ function linkDevice(){
+  setShowLink(true);
+  if(canStartLink)void run('webConnect',null);
+ }
+ useEffect(()=>{if(webConnected)setShowLink(false)},[webConnected]);
  const [syncingChat,setSyncingChat]=useState('');
  const [chatSync,setChatSync]=useState<{id:string;text:string}>();
  const [selectedFiles,setSelectedFiles]=useState<string[]>([]);
@@ -34,10 +61,22 @@ export function InboxView(){
   try{
    const id=await window.bloom.call('convertDocument',{id:file.id,mode:'pages',includeHidden:false});
    await refresh();
-   state.set({pdfPrintAttachment:id,pdfBatchDraft:[]});
+   setPreviewFileId('');setDetailsCustomer('');state.set({pdfPrintAttachment:id,pdfBatchDraft:[]});
   }catch(e){error(e)}finally{setConvertingOffice('')}
  }
  const customerFiles=active?data.attachments.filter(file=>file.customer_id===active.id):[];
+ const promoted=useRef(new Set<string>());
+ useEffect(()=>{promoted.current.clear()},[account,active?.id]);
+ useEffect(()=>{
+  if(!webConnected||!active)return;
+  const printable=new Set(data.messages.filter(m=>m.customer_id===active.id&&m.direction==='incoming'&&(m.kind==='image'||m.kind==='document')).map(m=>m.id));
+  // Limit promotion to the most recent files, including the other members of a photo album.
+  for(const file of customerFiles.filter(f=>f.message_id&&printable.has(f.message_id)).slice(0,12)){
+   if(!['Pending','Failed'].includes(file.status)||promoted.current.has(file.id))continue;
+   promoted.current.add(file.id);
+   void window.bloom.call('retryMedia',{id:file.id,visible:true}).catch(()=>{});
+  }
+ },[webConnected,active?.id,data.attachments,data.messages]);
  const picked=customerFiles.filter(file=>selectedFiles.includes(file.id)&&file.status==='Ready');
  const selectedPdfs=picked.filter(file=>file.mime==='application/pdf');
  const selectedPhotos=picked.filter(file=>file.mime.startsWith('image/'));
@@ -66,10 +105,14 @@ export function InboxView(){
   if(files[0].mime==='application/pdf')state.set({pdfPrintAttachment:ids[0],pdfBatchDraft:batch||ids.length>1?ids:[]});
   else state.set({view:'Print Studio',job:'',customer:active.id,photoStudio:true,photoDraft:ids,lightenPhotoDraft:false});
  }
+ function numberTickets(file:Attachment){
+  setPreviewFileId('');
+  state.set({view:'PDF Studio',ticketArtwork:file.id,pdfPrintAttachment:'',pdfBatchDraft:[]});
+ }
  function showFile(file:Attachment){
-  if(['Ready','Pending','Downloading','Failed','Cancelled','Available to download'].includes(file.status)){
+  if(['Ready','Needs conversion','Downloaded','Pending','Downloading','Failed','Cancelled','Available to download'].includes(file.status)){
    setDetailsCustomer('');setPreviewError(undefined);setPreviewFileId(file.id);
-   if(['Failed','Cancelled','Available to download'].includes(file.status))void window.bloom.call('retryMedia',{id:file.id})
+   if(['Failed','Cancelled','Available to download','Pending'].includes(file.status))void window.bloom.call('retryMedia',{id:file.id})
     .then(()=>refresh()).catch(e=>setPreviewError({id:file.id,message:e instanceof Error?e.message:String(e)}));
   }
   else state.set({attachment:file.id,view:'Documents'});
@@ -97,15 +140,17 @@ export function InboxView(){
   try{
    const result=await window.bloom.call('webChatSync',{id});
    await refresh();
-   const text=result.documents?`${result.documents} attachment(s) found. Open a ready file to preview or print it.`:'No attachments found in the history WhatsApp returned for this chat.';
+   const text=result.messages+' messages and '+result.documents+' attachments returned by WhatsApp.';
    setChatSync({id,text:text+(result.partial?' WhatsApp could only return history already loaded in this session.':'')});
   }catch(e){error(e)}finally{setSyncingChat('')}
  }
- const conversations=data.customers.map(c=>{
+ const matchingChats=data.customers.map(c=>{
   const list=messagesByCustomer.get(c.id)??[];
   return {c,list,count:list.filter(unreadInboxMessage).length};
- }).filter(({c,list,count})=>list.length>0&&match(query,c.name,c.phone)&&(!unread||count>0))
-  .sort((a,b)=>Number(b.count>0)-Number(a.count>0)||(b.list.at(-1)?.created??b.c.last).localeCompare(a.list.at(-1)?.created??a.c.last));
+ }).filter(({c,list,count})=>list.length>0&&match(query,c.name,c.phone))
+  .sort((a,b)=>(b.list.at(-1)?.created??b.c.last).localeCompare(a.list.at(-1)?.created??a.c.last));
+ const unreadChats=matchingChats.filter(item=>item.count>0);
+ const conversations=unread?unreadChats:matchingChats;
  const messages=messagesByCustomer.get(active?.id??'')??[];
  const groups=useMemo(()=>inboxMessageGroups(messages,message=>message.kind==='image'||
   !!filesByMessage.get(message.id)?.some(file=>file.mime.startsWith('image/'))),[messages,filesByMessage]);
@@ -118,7 +163,12 @@ export function InboxView(){
  const selectedChat=active?.id===state.customer?active?.id:undefined;
  const unreadInChat=messages.filter(unreadInboxMessage);
  const unreadKey=unreadInChat.map(message=>message.id).join('|');
- useEffect(()=>{if(active?.id&&active.id===state.customer&&unreadKey)void run('read',{id:active.id})},[active?.id,state.customer,unreadKey]);
+ useEffect(()=>{
+  if(!selectedChat||!unreadKey)return;
+  const mark=()=>{if(document.hasFocus()&&!document.hidden)void run('read',{id:selectedChat})};
+  mark();window.addEventListener('focus',mark);
+  return ()=>window.removeEventListener('focus',mark);
+ },[selectedChat,unreadKey]);
  useLayoutEffect(()=>{
   if(openedCustomer.current!==selectedChat){
    openedCustomer.current=selectedChat;
@@ -141,21 +191,46 @@ export function InboxView(){
  return <div className="stack whatsapp-inbox" data-connected={connected}>
  {!connected&&<div className="connection inbox-connection">
   <div role="status"><strong>WhatsApp · {data.connection.status}</strong>{data.connection.detail&&<small>{data.connection.detail}</small>}</div>
+  {(data.connection.mode==='web'||data.connection.status==='Disconnected')&&data.connection.status!=='Logging Out'&&<Button onClick={linkDevice}><QrCode size={16}/>{data.connection.qr?'Show QR code':canStartLink?'Link with QR':'View connection'}</Button>}
   <Button className="secondary" onClick={()=>state.set({view:'Automation Engine'})}>Connection settings</Button>
  </div>}
+ {showLink&&!connected&&<DetailDrawer title="Link WhatsApp" onClose={()=>setShowLink(false)}>
+  <div className="stack">
+   <p role="status">{data.connection.status}</p>
+   {data.connection.qr?<><img className="whatsapp-qr" src={data.connection.qr} alt="WhatsApp Web linking QR code" width={400} height={400}/><p>On your phone, open WhatsApp, choose Linked devices, then Link a device.</p></>:<p>{data.connection.detail||'Checking your saved session?'}</p>}
+   {canStartLink&&<Button onClick={linkDevice}>Request a fresh QR code</Button>}
+  </div>
+ </DetailDrawer>}
  <div className="inbox-layout panel">
- <aside className="conversation-list"><div className="padded stack"><h2>Conversations</h2>{data.connection.mode==="web"&&data.connection.status==="Connected"&&<><Button className="secondary" disabled={data.connection.sync?.startsWith("Syncing")} onClick={()=>void run("webSync",null)}>Sync recent chats</Button>{data.connection.sync&&<p className="subtle" role="status">{data.connection.sync}</p>}</>}<input aria-label="Find a conversation" placeholder="Find a conversation" value={query} onChange={e=>setQuery(e.target.value)}/><label className="check"><input type="checkbox" checked={unread} onChange={e=>setUnread(e.target.checked)}/> Unread only</label></div>
- {conversations.map(({c,list,count})=><button key={c.id} data-unread={count>0} className={'conversation '+(active?.id===c.id?'selected':'')} onClick={()=>{state.set({customer:c.id});setDraft('');setSelectedFiles([]);setPreviewFileId('')}}><span className="avatar">{c.name[0]}</span><span><strong>{c.name}</strong><small>{c.phone}</small><small>{list.at(-1)?.body||list.at(-1)?.kind}</small><small>{stamp(list.at(-1)?.created??c.last)}</small></span>{count>0&&<i className="unread unread-count" aria-label={count+" unread"}>{count}</i>}</button>)}
- {!conversations.length&&<Empty title="No conversations found"><p>Search for a customer by name or number, or sync recent chats after connecting.</p></Empty>}</aside>
- <section className="chat"><label className="check quick-pdf-toggle"><input type="checkbox" checked={state.autoPdfPrint} onChange={event=>{const enabled=event.target.checked;localStorage.setItem('autoPdfPrint',enabled?'on':'off');state.set({autoPdfPrint:enabled})}}/> Open print preview for new PDFs</label>{active?<><div className="chat-title"><span className="avatar">{active.name[0]}</span><div><strong>{active.name}</strong><p>{active.phone}</p></div><div className="actions chat-title-actions">
+ <aside className="conversation-list"><div className="padded stack">
+  <div className="inbox-heading"><h2><MessageCircle size={20}/> Chats</h2>
+   {webConnected&&<Button className="secondary" disabled={data.connection.sync?.startsWith("Syncing")} onClick={()=>void run("webSync",null)} title={data.connection.sync||'Sync recent chats'}><RefreshCw size={14}/> Sync recent chats</Button>}
+  </div>
+  {webConnected&&data.connection.sync&&!(messagesByCustomer.size&&data.connection.sync.startsWith('No direct chats'))&&<small role="status">{data.connection.sync}</small>}
+  <div className="inbox-search"><Search size={15}/><input type="search" aria-label="Find a conversation" placeholder="Search name or number" value={query} onChange={e=>setQuery(e.target.value)}/></div>
+  <div className="chat-filters" role="group" aria-label="Filter conversations">
+   <button type="button" aria-pressed={!unread} onClick={()=>setUnread(false)}>All chats</button>
+   <button type="button" aria-pressed={unread} onClick={()=>setUnread(true)}>Unread <span>{unreadChats.length}</span></button>
+  </div>
+ </div>
+ {conversations.map(({c,list,count})=><button key={c.id} aria-current={active?.id===c.id} data-unread={count>0} className={'conversation '+(active?.id===c.id?'selected':'')} onClick={()=>{state.set({customer:c.id});setDraft('');setSelectedFiles([]);setPreviewFileId('')}}><ContactAvatar customer={c} account={account}/>
+ <span className="chat-summary"><strong>{c.name||c.phone}</strong>
+ <small>{list.at(-1)?.direction==='outgoing'&&<Delivery status={list.at(-1)!.status}/>}{list.at(-1)?.body||chatLabels[list.at(-1)!.kind]||list.at(-1)?.kind}</small></span>
+ <span className="chat-meta"><time title={stamp(list.at(-1)!.created)}>{inboxDate(list.at(-1)!.created,now)==='Today'?new Date(list.at(-1)!.created).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}):new Date(list.at(-1)!.created).toLocaleDateString(undefined,{day:'numeric',month:'short'})}</time>{count>0&&<i className="unread unread-count" aria-label={count+" unread"}>{count}</i>}</span></button>)}
+ {!conversations.length&&(unread?<Empty title="No unread chats"/>:<Empty title="No conversations found"><p>Search for a customer by name or number, or sync recent chats after connecting.</p></Empty>)}</aside>
+ <section className="chat">{active?<><div className="chat-title"><ContactAvatar customer={active} account={account}/><div><strong>{active.name||active.phone}</strong>{active.name!==active.phone&&<p>{active.phone}</p>}</div><div className="actions chat-title-actions">
+ <label className="check quick-pdf-toggle" title="Open print preview for new PDFs"><input type="checkbox" checked={state.autoPdfPrint} onChange={event=>{const enabled=event.target.checked;localStorage.setItem('autoPdfPrint',enabled?'on':'off');state.set({autoPdfPrint:enabled})}} aria-label="Open print preview for new PDFs"/> Auto-preview PDFs</label>
  <Button disabled={!latestPdfBatch.length} onClick={()=>openPrintFiles(latestPdfBatch,true)} title={latestPdfBatch.length?'Open the latest received PDFs in print preview':'No received PDFs ready to print'}><Printer size={15}/> Print latest PDFs{latestPdfBatch.length>0&&' ('+latestPdfBatch.length+')'}</Button>
- <Button className="secondary" onClick={()=>setDetailsCustomer(active.id)}>Customer details</Button>
- </div></div><div ref={history} className="chat-history" onScroll={e=>{const area=e.currentTarget;followNewest.current=area.scrollHeight-area.scrollTop-area.clientHeight<60}}>{groups.map((group,index)=>{
+ {webConnected&&<Button className="secondary" disabled={!!syncingChat} onClick={()=>void loadChatDocuments(active.id)} title="Load available messages and files from this chat"><RefreshCw size={15}/>{syncingChat===active.id?'Syncing?':'Sync chat'}</Button>}
+ <Button className="secondary" onClick={()=>setDetailsCustomer(active.id)}><ContactRound size={15}/> Customer details</Button>
+ </div></div>
+ {chatSync?.id===active.id&&<div className="actions" role="status"><small>{chatSync.text}</small><Button className="quiet" onClick={()=>setChatSync(undefined)}>Dismiss</Button></div>}
+ <div ref={history} className="chat-history" onScroll={e=>{const area=e.currentTarget;followNewest.current=area.scrollHeight-area.scrollTop-area.clientHeight<60}}>{groups.map((group,index)=>{
  const first=group[0];
  const day=inboxDate(first.created,now);
  const previousDay=index>0?inboxDate(groups[index-1][0].created,now):undefined;
  const unreadId=unreadAnchor?.customer===active.id?unreadAnchor.message:firstUnread;
- const showUnread=group.some(message=>message.id===unreadId);
+ const showUnread=!!firstUnread&&group.some(message=>message.id===unreadId);
  const photoGroup=group.flatMap(message=>(filesByMessage.get(message.id)??[]).filter(file=>
   file.mime.startsWith('image/')||(!file.mime&&message.kind==='image')));
  const isAlbum=group.some(message=>message.kind==='album'||message.album_id);
@@ -176,21 +251,34 @@ export function InboxView(){
  {group.filter(message=>message.kind!=='album').map(m=>{
  const attachments=filesByMessage.get(m.id)??[];
  return <div className="chat-message-content" key={m.id}>
- {m.body||(!attachments.length?m.kind:'')}
+ {m.body||(!attachments.length?chatLabels[m.kind]||m.kind:'')}
  {attachments.map(a=><div className="chat-message-file" key={a.id}>
- <button className="file-link" onClick={()=>showFile(a)}><FileText size={16}/>{a.name} · {a.status}</button>
+ {a.status==='Ready'&&(a.mime==='application/pdf'||a.mime.startsWith('image/'))?
+ <button type="button" className="chat-asset" data-pdf={a.mime==='application/pdf'} aria-label={'Preview '+a.name} onClick={()=>showFile(a)}>
+  <span className="asset-stage"><DocumentThumbnail id={a.id} detail/>
+   <span className="asset-type">{a.mime==='application/pdf'?<><FileText size={14}/> PDF</>:<><PhotoIcon size={14}/> Photo</>}</span>
+   <span className="asset-expand"><Maximize2 size={15}/></span>
+  </span>
+  <span className="asset-caption"><strong title={a.name}>{a.name}</strong><small>{formatBytes(a.bytes)}</small></span>
+ </button>:<button className="file-link" onClick={()=>showFile(a)}><FileText size={16}/>{a.name} &middot; {a.status}</button>}
+ {['Downloaded','Ready','Needs conversion'].includes(a.status)&&<Button className="quiet" onClick={()=>void run('saveAttachment',{id:a.id},'File saved')}><Download size={14}/> Save as</Button>}
+ {['Failed','Cancelled','Available to download'].includes(a.status)&&<Button className="secondary" onClick={()=>showFile(a)}>{a.status==='Available to download'?'Download':'Retry download'}</Button>}
+ {a.status==='Pending'&&<Button className="secondary" onClick={()=>showFile(a)}>Download now</Button>}
+ {a.status==='Failed'&&a.download?.error&&<small role="alert">{a.download.error}</small>}
+ {a.status==='Downloading'&&<small role="status">{a.download?.bytes?formatBytes(a.download.bytes):'Preparing download...'}{a.download?.total?' / '+formatBytes(a.download.total):''}</small>}
  {a.status==='Needs conversion'&&/\.(docx?|pptx?)$/i.test(a.name)&&<div className="actions"><Button className="secondary" disabled={!!convertingOffice} onClick={()=>void printOffice(a)}><Printer size={14}/> {convertingOffice===a.id?'Converting…':'Convert & print'}</Button></div>}
  {a.status==='Ready'&&a.mime==='application/pdf'&&<div className="actions">
  <label className="check chat-pdf-pick"><input type="checkbox" aria-label={'Select '+a.name+' from chat'} checked={selectedFiles.includes(a.id)} onChange={e=>toggleFile(a.id,e.target.checked)}/> Include in print batch</label>
  <Button className="quiet" onClick={()=>openPrintFiles([a])}><Printer size={14}/> Print PDF</Button>
+ <Button className="quiet" onClick={()=>numberTickets(a)}><Ticket size={14}/> Ticket Numbering</Button>
  </div>}{a.status==='Ready'&&a.mime.startsWith('image/')&&<>
- <button className="chat-photo-thumbnail" aria-label={'Preview '+a.name} onClick={()=>showFile(a)}><DocumentThumbnail id={a.id}/></button>
  <div className="actions">
  <label className="check chat-pdf-pick"><input type="checkbox" aria-label={'Select '+a.name+' from chat'} checked={selectedFiles.includes(a.id)} onChange={e=>toggleFile(a.id,e.target.checked)}/> Include photo in print</label>
  <Button className="quiet" onClick={()=>openPrintFiles([a])}><Printer size={14}/> Print photo</Button>
+ <Button className="quiet" onClick={()=>numberTickets(a)}><Ticket size={14}/> Ticket Numbering</Button>
  <Button className="quiet" onClick={()=>state.set({view:'Documents',attachment:a.id,scannerAttachment:a.id})}><ScanLine size={14}/> Auto Scan &amp; Clean</Button>
  </div></>}
- </div>)}<small>{new Date(m.created).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})} &middot; {m.status}</small></div>})}
+ </div>)}<small className="message-stamp">{new Date(m.created).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}{m.direction==='outgoing'?<Delivery status={m.status}/>:m.unread!==0?<span>New</span>:null}</small></div>})}
  </div>
  </div></Fragment>})}</div>
  {(selectedPdfs.length>0||selectedPhotos.length>0)&&<div className="actions chat-pdf-toolbar">
@@ -199,7 +287,7 @@ export function InboxView(){
   {picked.length>0&&<Button className="quiet" onClick={()=>setSelectedFiles([])}>Clear selection</Button>}
   {(selectedPdfs.length>maxOrderFiles||selectedPhotos.length>40)&&<small role="status">Choose up to {maxOrderFiles} PDFs or 40 photos per order.</small>}
  </div>}
- <form className="composer" onSubmit={async e=>{e.preventDefault();if(sending||!draft.trim())return;setSending(true);try{if(await run('reply',{id:active.id,text:draft},'Reply submitted to WhatsApp')&&useWorkspace.getState().customer===active.id)setDraft('')}finally{setSending(false)}}}><input aria-label="Reply" placeholder="Write a reply" value={draft} maxLength={4096} onChange={e=>setDraft(e.target.value)}/><Button type="submit" disabled={sending||!draft.trim()||!['API reachable','Connected'].includes(data.connection.status)}>Send</Button></form></>:<Empty title="Select a conversation"/>}</section></div>
+ <form className="composer" onSubmit={async e=>{e.preventDefault();if(sending||!draft.trim())return;setSending(true);try{if(await run('reply',{id:active.id,text:draft},'Reply submitted to WhatsApp')&&useWorkspace.getState().customer===active.id)setDraft('')}finally{setSending(false)}}}><input aria-label="Reply" placeholder="Write a reply" value={draft} maxLength={4096} onChange={e=>setDraft(e.target.value)}/><Button type="submit" disabled={sending||!draft.trim()||!['API reachable','Connected'].includes(data.connection.status)}><Send size={15}/> Send</Button></form></>:<Empty title="Select a conversation"/>}</section></div>
  {active&&detailsCustomer===active.id&&<DetailDrawer title="Customer details" onClose={()=>setDetailsCustomer('')}><div className="stack chat-customer-details"><strong>{active.name}</strong><p>{active.phone||'Phone unavailable'}</p>{active.tag&&<Badge>{active.tag}</Badge>}<p>{money(data.jobs.filter(j=>j.customer_id===active.id&&j.status!=='Cancelled').reduce((n,j)=>n+j.total-j.paid,0))} outstanding</p><Button className="secondary" onClick={()=>state.set({view:'Customers',customer:active.id})}>View customer</Button><Button onClick={()=>state.set({view:'Print Studio',job:'',customer:active.id,photoStudio:true})}>Print customer photos</Button><h3>Chat documents</h3>{webConnected&&<Button className="secondary" disabled={!!syncingChat} onClick={()=>void loadChatDocuments(active.id)}>{syncingChat===active.id?"Loading documents…":"Load chat documents"}</Button>}{chatSync?.id===active.id&&<p className="subtle" role="status">{chatSync.text}</p>}{picked.length>0&&<div className="actions">
  {selectedPdfs.length>0&&<><Button className="secondary" onClick={()=>openPrintFiles(selectedPdfs,true)}>Add to order</Button></>}
  {selectedPhotos.length>0&&<Button onClick={()=>openPrintFiles(selectedPhotos)}>Print photos ({selectedPhotos.length})</Button>}
@@ -210,19 +298,26 @@ export function InboxView(){
   <small>{file.status}{file.bytes?' / '+Math.ceil(file.bytes/1024)+' KB':''}</small>
   <div className="actions">
    <Button className="quiet" onClick={()=>showFile(file)}>{file.status==='Ready'?'Preview':file.status==='Failed'?'Retry download':file.status==='Available to download'?'Download':'Open file'}</Button>
-   {file.status==='Ready'&&<Button className="quiet" onClick={()=>void run('saveAttachment',{id:file.id},'File saved')}>Download</Button>}
+   {['Ready','Needs conversion','Downloaded'].includes(file.status)&&<Button className="quiet" onClick={()=>void run('saveAttachment',{id:file.id},'File saved')}>Download</Button>}
    {file.status==='Ready'&&(file.mime==='application/pdf'||file.mime.startsWith('image/'))&&<Button className="quiet" onClick={()=>openPrintFiles([file])}>Print</Button>}
   </div>
  </div>)}</div>
  <h3>Previous orders</h3>{data.jobs.filter(j=>j.customer_id===active.id).map(j=><button className="file-link" key={j.id} onClick={()=>state.set({job:j.id,view:'Orders'})}>{j.id} · {orderStatusLabels[j.status]}</button>)}{data.jobs.some(j=>j.customer_id===active.id)&&<Button className="secondary" onClick={()=>state.set({view:'Print Studio',job:data.jobs.find(j=>j.customer_id===active.id)!.id})}>Quick print</Button>}<h3>Recent payments</h3>{data.payments.filter(payment=>data.jobs.some(job=>job.id===payment.job_id&&job.customer_id===active.id)).slice(0,4).map(payment=><small key={payment.id}>{money(payment.amount)} · {payment.method}</small>)}</div></DetailDrawer>}
  {filePreview&&<DetailDrawer title={filePreview.name} presentation="wide" onClose={()=>setPreviewFileId('')}>
   {filePreview.bytes>0&&<small>{formatBytes(filePreview.bytes)}</small>}
-  {filePreview.status==='Ready'?<div className="stack"><DocumentPreview key={filePreview.id} id={filePreview.id}/>
+  {filePreview.status==='Ready'?<div className="stack attachment-viewer"><DocumentPreview key={filePreview.id} id={filePreview.id}/>
    <div className="actions">
     {(filePreview.mime==='application/pdf'||filePreview.mime.startsWith('image/'))&&<Button onClick={()=>{setPreviewFileId('');openPrintFiles([filePreview])}}>Print</Button>}
+    {(filePreview.mime==='application/pdf'||filePreview.mime.startsWith('image/'))&&<Button className="secondary" onClick={()=>numberTickets(filePreview)}><Ticket size={16}/> Ticket Numbering</Button>}
     <Button className="secondary" onClick={()=>void run('saveAttachment',{id:filePreview.id},'File saved')}>Download</Button>
    </div>
-  </div>:filePreview.status==='Needs conversion'?<Button onClick={()=>{setPreviewFileId('');state.set({attachment:filePreview.id,view:'Documents'})}}>Open in Documents</Button>:previewDownloadError||['Failed','Cancelled'].includes(filePreview.status)?<div className="stack"><p role="alert">{previewDownloadError||filePreview.download?.error||(filePreview.status==='Cancelled'?'Download cancelled.':'Could not download this attachment.')}</p><Button onClick={()=>showFile(filePreview)}>Retry download</Button></div>:<div className="stack"><p role="status">{filePreview.status==='Downloading'?'Downloading':'Waiting to download'} {formatBytes(filePreview.download?.bytes??0)}{filePreview.download?.total?' / '+formatBytes(filePreview.download.total):''}</p>
+  </div>:['Downloaded','Needs conversion'].includes(filePreview.status)?<div className="stack">
+   {filePreview.status==='Downloaded'?<p>This file is available to save. No print preview is available for this format.</p>:<>
+    {/\.(docx?|pptx?|xlsx?|txt)$/i.test(filePreview.name)&&<Button disabled={!!convertingOffice} onClick={()=>void printOffice(filePreview)}><Printer size={14}/>{convertingOffice?'Preparing print preview...':'Convert & print'}</Button>}
+    <Button className="secondary" onClick={()=>{setPreviewFileId('');state.set({attachment:filePreview.id,view:'Documents'})}}>Open in Documents</Button>
+   </>}
+   <Button className="secondary" onClick={()=>void run('saveAttachment',{id:filePreview.id},'File saved')}>Save original</Button>
+  </div>:previewDownloadError||['Failed','Cancelled'].includes(filePreview.status)?<div className="stack"><p role="alert">{previewDownloadError||filePreview.download?.error||(filePreview.status==='Cancelled'?'Download cancelled.':'Could not download this attachment.')}</p><Button onClick={()=>showFile(filePreview)}>Retry download</Button></div>:<div className="stack"><p role="status">{filePreview.status==='Downloading'?'Downloading':'Waiting to download'} {formatBytes(filePreview.download?.bytes??0)}{filePreview.download?.total?' / '+formatBytes(filePreview.download.total):''}</p>
    {filePreview.download?.total?<progress aria-label="Attachment download" max={filePreview.download.total} value={filePreview.download.bytes}/>:<progress aria-label="Attachment download"/>}
    <Button onClick={()=>void run('cancelMedia',{id:filePreview.id})}>Cancel download</Button></div>}
  </DetailDrawer>}
@@ -353,7 +448,7 @@ export function Documents(){
  </div>}{active.status==='Ready'?<><DocumentPreview key={active.id} id={active.id} onCount={noCount}/><div className="actions">{active.mime==='application/pdf'?<Button onClick={()=>state.set({pdfPrintAttachment:active.id})}><Printer size={16}/> Print PDF</Button>:<Button disabled={creating} onClick={()=>void create([active.id])}>Create print order</Button>}{active.mime.startsWith('image/')&&<>
  <Button className="secondary" onClick={()=>state.set({view:'Print Studio',job:'',customer:active.customer_id??'walk-in',photoStudio:true,photoDraft:[active.id],lightenPhotoDraft:true})}>Lighten &amp; print</Button>
  <Button className="secondary" onClick={()=>openScanner([active.id])}><ScanLine size={16}/> Auto Scan &amp; Clean</Button>
- </>}</div></>:active.status==='Needs conversion'?<>
+ </>}</div></>:active.status==='Downloaded'?<Button onClick={()=>void run('saveAttachment',{id:active.id},'File saved')}>Save original</Button>:active.status==='Needs conversion'?<>
  {presentation&&<><label>PowerPoint output<select value={conversionMode} onChange={e=>setConversionMode(e.target.value as typeof conversionMode)}><option value="pages">Full-page slides (use for handouts)</option><option value="notes">Speaker notes pages</option><option value="outline">Outline</option></select></label><label className="check"><input type="checkbox" checked={includeHidden} onChange={e=>setIncludeHidden(e.target.checked)}/> Include hidden slides</label></>}
  <p>{active.mime.startsWith('image/')?'Conversion creates a separate PNG.':'Conversion creates a separate PDF using installed Office or LibreOffice for supported files. Check the preview before printing.'}</p><Button disabled={converting} onClick={()=>void convert()}>{converting?'Converting...':active.mime.startsWith('image/')?'Convert to PNG':'Convert to PDF'}</Button>{!active.mime.startsWith('image/')&&<Button className="secondary" disabled={converting} onClick={()=>void convert(true)}><Printer size={16}/> Convert &amp; print</Button>}
  </>:['Failed','Cancelled','Available to download'].includes(active.status)&&active.message_id?<Button onClick={()=>void run('retryMedia',{id:active.id})}>{active.status==='Failed'?'Retry download':'Download and preview'}</Button>:null}</div>:<Empty title="Select a file to preview"/>}</Panel>{scannerIds.length>0&&<ScannerDialog ids={scannerIds} onClose={()=>setScannerIds([])}/>}</div>
