@@ -1,5 +1,12 @@
 # BloomConnect development status
 
+## 0.4.30 - Printer selection, photo layout and print retries
+
+- Windows printer discovery merges the full installed physical printer list, including non-default and offline queues, so operators can select any installed Epson, Toshiba, Kyocera or other printer.
+- Healthy printer capabilities are reused for five minutes to avoid repeating slow driver queries while preparing a job. Offline and error results are checked again immediately.
+- Print Queue can close matching unresolved entries and retry their saved settings in one action. The A4 four-photo preset keeps the full photo visible with 5 mm margins and 2 mm spacing.
+- The app build succeeds. Physical printer output and Kyocera spool timing still require a connected Windows printer for verification.
+
 ## 0.3.2 — Emerald theme
 
 - Reworked the shared light and dark palettes around forest green, emerald, and teal. The update covers navigation, the dashboard, onboarding, document and print screens, and workflow accents.

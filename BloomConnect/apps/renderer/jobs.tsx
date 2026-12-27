@@ -564,9 +564,24 @@ export function Queue({history=false}:{history?:boolean}){
   setRepeating(q.id);
   try{await run('print',{...request.data,id:q.job_id},'Print sent to Windows. Check the physical output.')}finally{setRepeating('')}
  }
+ async function retry(q:Submission){
+  if(repeating)return;
+  let saved:unknown;
+  try{saved=JSON.parse(q.settings??'null')}catch{s.set({view:'Print Studio',job:q.job_id});return}
+  const request=schemas.print.safeParse(saved);
+  if(!request.success){s.set({view:'Print Studio',job:q.job_id});return}
+  const files=submittedFiles(q);
+  const openEntries=data.queue.filter(entry=>entry.job_id===q.job_id&&['Submitted','Unconfirmed'].includes(entry.status)&&submittedFiles(entry).some(file=>files.includes(file)));
+  setRepeating(q.id);
+  try{
+   for(const entry of openEntries)if(!await run('queue',{id:entry.id,status:'Cancelled'},'Previous print entry closed.'))return;
+   await run('print',{...request.data,id:q.job_id},'Print sent to Windows. Check the physical output.');
+  }finally{setRepeating('')}
+ }
  const entryActions=(q:Submission)=><>
-  {confirmable(q)&&<Button disabled={!!confirming} onClick={()=>void run('queue',{id:q.id,status:'Completed'},'Physical completion recorded')}>Confirm printed</Button>}
-  {['Failed','Unconfirmed','Submitted'].includes(q.status)&&<Button className="secondary" onClick={()=>setClose(q.id)}>Close entry</Button>}
+  {confirmable(q)&&<Button disabled={!!confirming||!!repeating} onClick={()=>void run('queue',{id:q.id,status:'Completed'},'Physical completion recorded')}>Confirm printed</Button>}
+  {['Failed','Unconfirmed','Submitted'].includes(q.status)&&<Button className="secondary" disabled={!!repeating} onClick={()=>void retry(q)} title="Resends these files. If Windows already printed the earlier job, this may print duplicates.">{q.status==='Failed'?'Retry this print':'Close & retry'}</Button>}
+  {['Failed','Unconfirmed','Submitted'].includes(q.status)&&<Button className="quiet" disabled={!!repeating} onClick={()=>setClose(q.id)}>Close entry</Button>}
   {q.status==='Completed'&&findJob(q.job_id)?.status!=='Cancelled'&&q.settings&&<PrinterPropertiesButton printer={q.printer} disabled={!!repeating}/>}
   {q.status==='Completed'&&findJob(q.job_id)?.status!=='Cancelled'&&q.settings&&<Button className="secondary" disabled={!!repeating} onClick={()=>void repeat(q)}>Repeat this print</Button>}
  </>;

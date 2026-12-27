@@ -304,13 +304,13 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
  function fillFourOnA4(){
   setPaper('A4');setLandscape(true);setGrid(true);setRows(2);setColumns(2);setOrder('horizontal');
   setGridCapacity(undefined);
-  setDuplex('simplex');setGuides(false);setMargin(0);setGap(0);setWhiteBorder(0);
-  setOriginal('');setPdfPreview('');setPhotoFit('cover');
+  setDuplex('simplex');setGuides(false);setMargin(5);setGap(2);setWhiteBorder(0);
+  setOriginal('');setPdfPreview('');setPhotoFit('contain');
  }
  function setA4Grid(count:number){
   const best=gridForPhotoCount(count,landscape);
   setPaper('A4');setGrid(true);setRows(best.rows);setColumns(best.columns);setGridCapacity(count);
-  setOrder('horizontal');setGuides(false);setWhiteBorder(0);setMargin(0);setGap(0);
+  setOrder('horizontal');setGuides(false);setWhiteBorder(0);setMargin(5);setGap(2);
   setOriginal('');setPdfPreview('');setPhotoFit('contain');
  }
  function fitOnA4(){
@@ -810,7 +810,7 @@ export function PhotoStudio({onBack}:{onBack:()=>void}){
 
  <div className="form-grid"><label>Paper<select value={paper} onChange={e=>setPaper(e.target.value as typeof paper)}>{['A4','A3','A5','A6','Letter','Legal','Custom'].map(p=><option key={p}>{p}</option>)}</select></label>{paper==='Custom'&&<div className="form-grid"><label>Paper width mm<input type="number" min="20" max="2000" value={paperWidth} onChange={e=>setPaperWidth(Number(e.target.value))}/></label><label>Paper height mm<input type="number" min="20" max="2000" value={paperHeight} onChange={e=>setPaperHeight(Number(e.target.value))}/></label></div>}<label>Orientation<select value={landscape?'landscape':'portrait'} onChange={e=>setLandscape(e.target.value==='landscape')}><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label></div>
  <div className="actions">
- <Button className="secondary" onClick={fillFourOnA4}>Fill A4 landscape · 4 photos (crop)</Button>
+ <Button className="secondary" onClick={fillFourOnA4}>4 photos on A4 · fit with margins</Button>
  <Button className="secondary" onClick={()=>fullA4()}>Full page: 1 photo per side</Button>
  </div>
  {!grid&&<label>Image fitting<select value={fit} onChange={e=>grid?setPhotoFit(e.target.value as Item['fit']):setFit(e.target.value as Item['fit'])}><option value="contain">Fit whole photo</option><option value="cover">Fill and crop (approved)</option></select></label>}

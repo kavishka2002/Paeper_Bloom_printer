@@ -37,7 +37,10 @@ export async function windowsBridge(script:string,action:'capabilities'|'submit'
     return JSON.parse(output.replace(/^\uFEFF/,''));
   }finally{await rm(folder,{recursive:true,force:true})}
 }
-const capabilityReuseMs=30_000;
+// Driver capability reads can be slow on office MFPs. Reuse a healthy result
+// across the time it takes to select and arrange photos; error/offline results
+// are discarded below and queried again immediately.
+const capabilityReuseMs=5*60_000;
 const capabilityQueries=new Map<string,{result:Promise<PrinterCapabilities>;completedAt?:number}>();
 export function queryCapabilities(script:string,printer:string,s?:PrintSettings,reuseRecent=false){
   const dimensions=s?paperDimensions(s.paper,s.customPaper):undefined;
@@ -72,8 +75,9 @@ export function openPrinterDialog(printer:string,kind:'preferences'|'properties'
 export async function installedPrinters(enumerate:()=>Promise<{name:string;displayName:string;isDefault?:boolean;status?:number}[]>):Promise<Printer[]>{
  let devices:Printer[];
  try{devices=(await enumerate()).map(p=>({...p,isDefault:p.isDefault??false}))}catch(e){if(process.platform!=='win32')throw e;devices=[]}
- if(process.platform!=='win32'||devices.some(p=>p.isDefault&&!isVirtualPrinter(p.name)&&!isVirtualPrinter(p.displayName)))return devices;
- // Some shared Windows queues are omitted by Chromium after a reconnect.
+ if(process.platform!=='win32')return devices;
+ // Electron can omit non-default or temporarily-offline Windows queues. Merge
+ // the full spooler list so every installed physical printer can be selected.
  const command='[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Printer -ErrorAction Stop | Select-Object Name,Default,DriverName,PortName,WorkOffline)';
  const output=await new Promise<string>(resolve=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],
   {windowsHide:true,timeout:5000,encoding:'utf8'},(error,stdout)=>resolve(error?'':stdout)));
@@ -83,8 +87,8 @@ export async function installedPrinters(enumerate:()=>Promise<{name:string;displ
   for(const q of queues){
    const existing=devices.find(p=>p.name.toLowerCase()===q.Name.toLowerCase());
    if(existing){existing.isDefault=q.Default;continue}
-   if(q.WorkOffline||isVirtualPrinter(q.Name)||isVirtualPrinter(q.DriverName)||isFileOutputPrinter(q.PortName))continue;
-   devices.push({name:q.Name,displayName:q.Name,isDefault:q.Default});
+   if(isVirtualPrinter(q.Name)||isVirtualPrinter(q.DriverName)||isFileOutputPrinter(q.PortName))continue;
+   devices.push({name:q.Name,displayName:q.Name,isDefault:q.Default,status:q.WorkOffline?7:undefined});
   }
  }catch{ /* Keep the original Windows list if the secondary query is unavailable. */ }
  return devices;
