@@ -8,7 +8,7 @@ import {ArrowDown,ArrowUp,BookOpen,Printer} from 'lucide-react';
 import {calculateBulk,documentPricing,type CalculationInput} from '../../packages/printing/calculation';
 import {isPdfPrinter,isVirtualPrinter} from '../../packages/printing/capabilities';
 import {planDocument,plannedOutput,type DocumentInfo} from '../../packages/printing/plan';
-import {maxRasterPixels,rasterPixels} from '../../packages/printing/raster-budget';
+import {defaultDocumentDpi,maxRasterPixels,rasterPixels} from '../../packages/printing/raster-budget';
 import {batchPdfFileSchema,normalizedSettings,type BatchPdfFile} from '../../packages/printing/settings';
 import type {PricingRule} from '../../packages/shared/contracts';
 import {usePaperPrinter,Button,Panel,PrinterPropertiesButton,money,useData} from './context';
@@ -20,9 +20,14 @@ import {BookletWizard,DuplexOptions,DuplexTest,PrintEstimate} from './print-sett
 import {isManualDuplex} from '../../packages/printing/duplex';
 
 const defaults:BatchPdfFile={paper:'A4',copies:1,nup:1,colour:false,landscape:false,duplex:'auto',range:''};
-const settingsFor=(printer:string,file:BatchPdfFile)=>normalizedSettings({
- rotation:0,fit:'contain',layout:'single',adaptiveRenderDpi:file.renderDpi===undefined,...file,printer
-});
+const settingsFor=(printer:string,file:BatchPdfFile)=>{
+ const adaptive=file.adaptiveRenderDpi===true||file.renderDpi===undefined;
+ return normalizedSettings({
+  rotation:0,fit:'contain',layout:'single',...file,printer,
+  renderDpi:file.renderDpi??defaultDocumentDpi(file.paper,file.customPaper),
+  adaptiveRenderDpi:adaptive
+ });
+};
 function printError(error:unknown){
  return (error instanceof Error?error.message:String(error)).replace(/^Error invoking remote method 'bloom:call':\s*(?:Error:\s*)?/,'');
 }

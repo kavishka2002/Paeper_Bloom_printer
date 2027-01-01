@@ -4,7 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Client, LocalAuth, type Chat, type Contact, type Message} from 'whatsapp-web.js';
 import QRCode from 'qrcode';
-import {launch,type Browser,type ConsoleMessage,type HTTPRequest,type Page} from 'puppeteer-core';
+import {launch,type Browser,type ConsoleMessage,type HTTPRequest,type JSHandle,type Page} from 'puppeteer-core';
 import {installWhatsAppAuthStateFallback,whatsappAccountIsReadyFromPage,whatsappAuthStateFromPage} from './auth-state';
 export {whatsappAuthStateFromPage} from './auth-state';
 
@@ -765,20 +765,47 @@ export class WebAdapter {
     await Promise.all(Array.from({length:Math.min(4,chats.length)},worker));
     return {chats:chats.length,failed,imported};
   }
-  private async recoverPhoto(client:Client,id:string){
-    // Some album entries lose directPath while WhatsApp still holds the full image.
-    // Never substitute a preview, a neighbouring album item or an unrelated chat's image.
-    const recovered=await client.pupPage?.evaluate(async key=>{
-      type Photo={id?:{_serialized?:string;$1?:string};type?:string;size?:number;filehash?:string;isViewOnce?:boolean;
+  private async recoverCachedMedia(client:Client,id:string){
+    // Some older image/document messages lose their directPath while WhatsApp still
+    // holds the exact media blob. Never substitute a preview or a neighbouring item.
+    const page=client.pupPage;
+    if(!page)return;
+    if(typeof page.evaluateHandle!=='function'){
+      const recovered=await page.evaluate(async key=>{
+        type Media={id?:{_serialized?:string;$1?:string};type?:string;size?:number;filehash?:string;isViewOnce?:boolean;
+          mediaObject?:{filehash?:string;mediaBlob?:{forceToBlob:()=>Blob}}};
+        type Collection={get:(id:string)=>Media|undefined;getMessagesById:(ids:string[])=>Promise<{messages?:Media[]}>};
+        const runtime=window as unknown as {
+          require:(name:string)=>{Msg:Collection;InMemoryMediaBlobCache?:{get:(hash:string)=>Blob|undefined}};
+          WWebJS:{resolveMediaBlob:(id:string)=>Promise<{blob:Blob}|null>;arrayBufferToBase64Async:(bytes:ArrayBuffer)=>Promise<string>};
+        };
+        const collection=runtime.require('WAWebCollections').Msg;
+        const msg=collection.get(key)??(await collection.getMessagesById([key]))?.messages?.[0];
+        if(!msg||!['image','document'].includes(msg.type??'')||msg.isViewOnce||(msg.id?._serialized??msg.id?.$1)!==key)return;
+        const hash=msg.filehash||msg.mediaObject?.filehash;
+        let blob:Blob|undefined;
+        if(hash){try{blob=runtime.require('WAWebMediaInMemoryBlobCache').InMemoryMediaBlobCache?.get(hash)}catch{}}
+        if(!blob)blob=await msg.mediaObject?.mediaBlob?.forceToBlob();
+        if(!blob)blob=(await runtime.WWebJS.resolveMediaBlob(key))?.blob;
+        if(!blob?.size||blob.size>16*1024**2||Number(msg.size)>0&&Number(msg.size)!==blob.size||!hash&&!Number(msg.size))return;
+        return {data:await runtime.WWebJS.arrayBufferToBase64Async(await blob.arrayBuffer()),hash,size:blob.size};
+      },id);
+      if(!recovered)return;
+      const bytes=Buffer.from(recovered.data,'base64');
+      if(bytes.length!==recovered.size||recovered.hash&&!createHash('sha256').update(bytes).digest().equals(Buffer.from(recovered.hash,'base64')))return;
+      return {stream:(async function*(){yield bytes})(),size:bytes.length};
+    }
+    const handle=await page.evaluateHandle(async key=>{
+      type Media={id?:{_serialized?:string;$1?:string};type?:string;size?:number;filehash?:string;isViewOnce?:boolean;
         mediaObject?:{filehash?:string;mediaBlob?:{forceToBlob:()=>Blob}}};
-      type Collection={get:(id:string)=>Photo|undefined;getMessagesById:(ids:string[])=>Promise<{messages?:Photo[]}>};
+      type Collection={get:(id:string)=>Media|undefined;getMessagesById:(ids:string[])=>Promise<{messages?:Media[]}>};
       const runtime=window as unknown as {
         require:(name:string)=>{Msg:Collection;InMemoryMediaBlobCache?:{get:(hash:string)=>Blob|undefined}};
         WWebJS:{resolveMediaBlob:(id:string)=>Promise<{blob:Blob}|null>;arrayBufferToBase64Async:(bytes:ArrayBuffer)=>Promise<string>};
       };
       const collection=runtime.require('WAWebCollections').Msg;
       const msg=collection.get(key)??(await collection.getMessagesById([key]))?.messages?.[0];
-      if(!msg||msg.type!=='image'||msg.isViewOnce||(msg.id?._serialized??msg.id?.$1)!==key)return;
+      if(!msg||!['image','document'].includes(msg.type??'')||msg.isViewOnce||(msg.id?._serialized??msg.id?.$1)!==key)return;
       const hash=msg.filehash||msg.mediaObject?.filehash;
       let blob:Blob|undefined;
       if(hash){
@@ -786,17 +813,41 @@ export class WebAdapter {
       }
       if(!blob)blob=await msg.mediaObject?.mediaBlob?.forceToBlob();
       if(!blob)blob=(await runtime.WWebJS.resolveMediaBlob(key))?.blob;
-      if(!blob?.size||blob.size>16*1024**2||Number(msg.size)>0&&Number(msg.size)!==blob.size)return;
+      if(!blob?.size||blob.size>2*1024**3||Number(msg.size)>0&&Number(msg.size)!==blob.size)return;
       if(!hash&&!Number(msg.size))return;
-      return {data:await runtime.WWebJS.arrayBufferToBase64Async(await blob.arrayBuffer()),hash,size:blob.size};
-    },id);
-    if(!recovered)return;
-    const bytes=Buffer.from(recovered.data,'base64');
-    if(bytes.length!==recovered.size)return;
-    if(recovered.hash&&!createHash('sha256').update(bytes).digest().equals(Buffer.from(recovered.hash,'base64')))return;
-    return {stream:(async function*(){yield bytes})(),size:bytes.length};
+      return {blob,hash,size:blob.size};
+    },id) as JSHandle<{blob:Blob;hash?:string;size:number}|undefined>;
+    let metadata:{hash?:string;size:number}|null;
+    try{metadata=await handle.evaluate(value=>{
+      const media=value as {blob?:Blob;hash?:unknown}|null|undefined;
+      return media?{hash:typeof media.hash==='string'?media.hash:undefined,size:media.blob?.size??0}:null;
+    })}
+    catch(error){await handle.dispose().catch(()=>{});throw error}
+    if(!metadata?.size){await handle.dispose();return}
+    const hash=metadata.hash;
+    const size=metadata.size;
+    const stream=(async function*(){
+      const digest=createHash('sha256');
+      try{
+        for(let offset=0;offset<size;offset+=2*1024*1024){
+          const end=Math.min(size,offset+2*1024*1024);
+          const encoded=await handle.evaluate(async(value,start,stop)=>{
+            const media=value as {blob:Blob};
+            const runtime=window as unknown as Window&{WWebJS:{arrayBufferToBase64Async:(bytes:ArrayBuffer)=>Promise<string>}};
+            const bytes=await media.blob.slice(start,stop).arrayBuffer();
+            return runtime.WWebJS.arrayBufferToBase64Async(bytes);
+          },offset,end);
+          const chunk=Buffer.from(encoded,'base64');
+          if(chunk.length!==end-offset)throw new Error('WhatsApp returned an incomplete cached attachment.');
+          digest.update(chunk);
+          yield chunk;
+        }
+        if(hash&&!digest.digest().equals(Buffer.from(hash,'base64')))throw new Error('WhatsApp returned a damaged cached attachment.');
+      }finally{await handle.dispose().catch(()=>{})}
+    })();
+    return {stream,size};
   }
-  async download(id:string,signal:AbortSignal,photo=false){
+  async download(id:string,signal:AbortSignal){
     signal.throwIfAborted();
     if(!this.ready)throw new Error('WhatsApp Web is offline.');
     const cached=this.incoming.get(id);
@@ -827,14 +878,26 @@ export class WebAdapter {
             if(media){
               const size=Number(media.filesize);
               const stream=media.stream;
+              const recover=()=>this.recoverCachedMedia(client,id);
               // The browser has the blob. Release stalled transfers for automatic retry.
               async function* chunks(){
                 const idle=setTimeout(()=>stream.destroy(new Error('WhatsApp stopped sending attachment data.')),90_000).unref();
+                let received=false;
                 try{
                   for await(const chunk of stream as AsyncIterable<Uint8Array>){
                     idle.refresh();
+                    received=true;
                     yield chunk;
                   }
+                  if(!received){
+                    const recovered=await recover();
+                    if(recovered)for await(const chunk of recovered.stream)yield chunk;
+                  }
+                }catch(error){
+                  if(received)throw error;
+                  const recovered=await recover();
+                  if(!recovered)throw error;
+                  for await(const chunk of recovered.stream)yield chunk;
                 }finally{clearTimeout(idle);stream.destroy()}
               }
               return {stream:chunks(),size:Number.isSafeInteger(size)&&size>0?size:undefined};
@@ -844,9 +907,9 @@ export class WebAdapter {
           if(startup.aborted)throw error;
           lastError=error;
         }
-        if(photo&&(pause===0||pause===5000)){
+        if(pause===0||pause===5000){
           try{
-            const recovered=await Promise.race([this.recoverPhoto(client,id),interrupted]);
+            const recovered=await Promise.race([this.recoverCachedMedia(client,id),interrupted]);
             if(recovered)return recovered;
           }catch(error){
             if(startup.aborted)throw error;

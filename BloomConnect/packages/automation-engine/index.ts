@@ -332,8 +332,7 @@ async function downloadMedia(id:string,signal:AbortSignal){
   let lastUpdate=0;
   try{
     await mediaRecovery;
-    const photo=current instanceof WebAdapter&&a.message_id&&row<{kind:string}>('SELECT kind FROM messages WHERE id=?',a.message_id)?.kind==='image';
-    const source=await current.download(a.remote,signal,!!photo);
+    const source=await current.download(a.remote,signal);
     const saved=await storeDownload(mediaDir,source,signal,(bytes,total)=>{
       if(Date.now()-lastUpdate<300)return;
       lastUpdate=Date.now();downloadStatus.set(id,{bytes,total});changed();
@@ -564,7 +563,7 @@ function needsWebImport(current:WebAdapter):Parameters<WebAdapter['syncCachedMes
 }
 async function recoverCachedWebMessages(){
   const current=web;
-  if(!current||connection.status!=='Connected'||scanningCachedWeb===current)return;
+  if(!current||connection.status!=='Connected'||syncingWeb===current||scanningCachedWeb===current)return;
   scanningCachedWeb=current;
   try{
     await current.syncCachedMessages(needsWebImport(current),messages=>saveWebHistory(current,messages,true));
@@ -576,7 +575,7 @@ async function recoverCachedWebMessages(){
 }
 async function recoverWebMessages(){
   const current=web;
-  if(!current||connection.status!=='Connected'||recoveringWeb===current)return;
+  if(!current||connection.status!=='Connected'||syncingWeb===current||recoveringWeb===current)return;
   recoveringWeb=current;
   try{
     const result=await current.syncHistory(messages=>saveWebHistory(current,messages),true,needsWebImport(current));
@@ -753,8 +752,6 @@ async function connectWeb(_input:null=null,automatic=false){
         webRetryAttempt=0;
         if(webRetry){clearTimeout(webRetry);webRetry=undefined}
         connection={status:'Connected',mode:'web',phone,webhook:false};changed();
-        void recoverCachedWebMessages();
-        void recoverWebMessages();
         void syncWebChats(true);
         for(const a of rows<{id:string}>("SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.account_id=? AND a.remote IS NOT NULL AND (a.status='Pending' OR (a.status='Available to download' AND m.direction='incoming' AND m.kind NOT IN ('sticker','video','audio','ptt'))) ORDER BY CASE WHEN m.direction='incoming' AND m.kind IN ('image','document') THEN 0 ELSE 1 END,a.created DESC",account))void receiveMedia(a.id).catch(()=>{});
       },

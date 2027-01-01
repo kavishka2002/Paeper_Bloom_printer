@@ -1,5 +1,12 @@
 # BloomConnect development status
 
+## 0.4.31 - WhatsApp print flow and GitHub release
+
+- PowerPoint files from WhatsApp have a direct print action that converts them to PDF and opens the normal print flow.
+- WhatsApp attachment recovery handles older media when the initial download fails. Photo printing defaults to normal A4 paper and keeps the original image quality within the print resolution budget.
+- Printing uses Windows installed printer queues, including non-default printers, so any printer with a usable Windows driver can be selected.
+- A GitHub Actions workflow builds the Windows installer and publishes it with update metadata when a `v*` tag is pushed. The app build succeeds; output on a physical printer still depends on the installed driver and device.
+
 ## 0.4.30 - Printer selection, photo layout and print retries
 
 - Windows printer discovery merges the full installed physical printer list, including non-default and offline queues, so operators can select any installed Epson, Toshiba, Kyocera or other printer.

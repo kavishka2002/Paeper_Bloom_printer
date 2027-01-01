@@ -9,6 +9,7 @@ import {canPrintWithoutCapabilities,isFileOutputPrinter,isPdfPrinter,isVirtualPr
 import {paperNames} from '../../packages/printing/paper';
 import {BookletWizard,DocumentPricingSettings,DuplexOptions,DuplexTest,PrintEstimate,ProfessionalSettings,SkipAutoMessages} from './print-settings';
 import {normalizedSettings,type PrintSettingsInput} from '../../packages/printing/settings';
+import {defaultDocumentDpi} from '../../packages/printing/raster-budget';
 import {packsPhotoCopies,planDocument,selectedPages,type DocumentInfo} from '../../packages/printing/plan';
 import {usePaperPrinter} from './context';
 import {inspectDocument,needsPixelAnalysis} from './pdf';
@@ -190,7 +191,8 @@ function PdfStudio({attachmentId,batchEditor}:{attachmentId?:string;batchEditor?
   }catch{matchHint='Choose a valid page range to match the PDF paper size.'}
  }
  const paper=matched?.paper??manualPaper;
- const options={...baseOptions,paper,renderDpi:advanced.renderDpi??150,adaptiveRenderDpi:advanced.renderDpi===undefined||advanced.adaptiveRenderDpi===true,orientation:matched&&orientation==='portrait'&&advanced.orientation===undefined?'auto' as const:orientation,...(matched&&{customPaper:matched.customPaper,tray:undefined})} as const;
+ const autoDpi=defaultDocumentDpi(paper,matched?.customPaper??advanced.customPaper);
+ const options={...baseOptions,paper,renderDpi:advanced.renderDpi??autoDpi,adaptiveRenderDpi:advanced.renderDpi===undefined||advanced.adaptiveRenderDpi===true,orientation:matched&&orientation==='portrait'&&advanced.orientation===undefined?'auto' as const:orientation,...(matched&&{customPaper:matched.customPaper,tray:undefined})} as const;
  const paperWidth=options.customPaper?.widthMm,paperHeight=options.customPaper?.heightMm;
  const [capabilityError,setCapabilityError]=useState('');
  const [capabilityRefresh,refreshCapabilities]=useState(0);

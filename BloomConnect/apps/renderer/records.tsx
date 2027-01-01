@@ -266,7 +266,7 @@ export function InboxView(){
  {a.status==='Pending'&&<Button className="secondary" onClick={()=>showFile(a)}>Download now</Button>}
  {a.status==='Failed'&&a.download?.error&&<small role="alert">{a.download.error}</small>}
  {a.status==='Downloading'&&<small role="status">{a.download?.bytes?formatBytes(a.download.bytes):'Preparing download...'}{a.download?.total?' / '+formatBytes(a.download.total):''}</small>}
- {a.status==='Needs conversion'&&/\.(docx?|pptx?)$/i.test(a.name)&&<div className="actions"><Button className="secondary" disabled={!!convertingOffice} onClick={()=>void printOffice(a)}><Printer size={14}/> {convertingOffice===a.id?'Converting…':'Convert & print'}</Button></div>}
+ {a.status==='Needs conversion'&&/\.(docx?|pptx?)$/i.test(a.name)&&<div className="actions"><Button className="secondary" disabled={!!convertingOffice} onClick={()=>void printOffice(a)}><Printer size={14}/> {convertingOffice===a.id?'Preparing print…':/\.pptx?$/i.test(a.name)?'Print PowerPoint':'Convert & print'}</Button></div>}
  {a.status==='Ready'&&a.mime==='application/pdf'&&<div className="actions">
  <label className="check chat-pdf-pick"><input type="checkbox" aria-label={'Select '+a.name+' from chat'} checked={selectedFiles.includes(a.id)} onChange={e=>toggleFile(a.id,e.target.checked)}/> Include in print batch</label>
  <Button className="quiet" onClick={()=>openPrintFiles([a])}><Printer size={14}/> Print PDF</Button>

@@ -74,6 +74,8 @@ npm.cmd run dev
 npm.cmd run installer
 ```
 
+Pushing a version tag such as `v0.4.31` starts the Windows GitHub Actions release workflow. It builds the installer and publishes it with the updater files to GitHub Releases.
+
 The desktop main process owns privileged Windows operations and validates renderer IPC. A separate Node.js child process owns SQLite, incoming webhooks, media and automation. The React renderer has context isolation, a sandbox, a limited preload bridge and a local app protocol. PDF.js prepares printable pages and Sharp validates supported raster files. The NSIS configuration preserves application data during updates and uninstall.
 
 See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for verification and limitations.

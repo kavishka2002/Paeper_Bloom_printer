@@ -1,0 +1,61 @@
+name: Build and publish Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: BloomConnect/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: BloomConnect
+
+      - name: Build Windows installer
+        run: npm run installer
+        working-directory: BloomConnect
+
+      - name: Verify release files
+        shell: pwsh
+        working-directory: BloomConnect
+        run: |
+          $version = node -p "require('./package.json').version"
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Release tag $env:GITHUB_REF_NAME does not match package version v$version."
+          }
+          $installer = "release/BloomConnect-Setup-$version.exe"
+          if (-not (Test-Path -LiteralPath $installer)) {
+            throw "Installer was not created: $installer"
+          }
+          if (-not (Test-Path -LiteralPath 'release/latest.yml')) {
+            throw 'Updater metadata release/latest.yml was not created.'
+          }
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: BloomConnect ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            BloomConnect/release/BloomConnect-Setup-*.exe
+            BloomConnect/release/latest.yml
+            BloomConnect/release/*.blockmap
